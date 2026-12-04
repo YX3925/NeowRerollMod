@@ -1046,15 +1046,25 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         if (!TryResolveControlledModel(model, out var scope, out ulong ownerNetId))
             return true; // Uncontrolled Neow page -> native passthrough
 
-        if (scope.IsRunFaulted)
+        if (scope.IsRunFaulted || scope.Coordinator is { VisitState: NeowVisitState.Faulted })
         {
-            Log.Info($"[NeowRerollMod] choice-gate: blocked UI click on faulted MP run (index={index}).");
+            Log.Info($"[NeowRerollMod] choice-gate: blocked UI click on faulted MP run (index={index}, runFaulted={scope.IsRunFaulted}, visit={scope.Coordinator?.VisitState}).");
             return false;
         }
 
-        // Preserve native Proceed on a normally finished controlled Neow page.
-        if (model.IsFinished && option is { IsProceed: true })
-            return true;
+        if (option is { IsProceed: true })
+        {
+            // Preserve native Proceed ONLY on a healthy, active, normally finished controlled Neow page.
+            if (!scope.IsRunFaulted &&
+                scope.Coordinator is { VisitState: NeowVisitState.Active } &&
+                model.IsFinished)
+            {
+                return true;
+            }
+
+            Log.Info($"[NeowRerollMod] choice-gate: blocked Proceed UI click on controlled MP Neow (index={index}, finished={model.IsFinished}, hasCoord={scope.Coordinator is not null}, visit={scope.Coordinator?.VisitState}).");
+            return false;
+        }
 
         if (NeowMeasuredReflow.IsPending(layout))
         {
@@ -1068,9 +1078,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             return false;
         }
 
-        if (model.IsFinished || option is null || option.IsLocked || option.IsProceed)
+        if (model.IsFinished || option is null || option.IsLocked || option.IsProceed || option.Relic is null)
         {
-            Log.Info($"[NeowRerollMod] choice-gate: blocked non-selectable UI click on controlled MP Neow (index={index}, finished={model.IsFinished}, null={option is null}, locked={option?.IsLocked}, proceed={option?.IsProceed}).");
+            Log.Info($"[NeowRerollMod] choice-gate: blocked non-selectable UI click on controlled MP Neow (index={index}, finished={model.IsFinished}, null={option is null}, locked={option?.IsLocked}, proceed={option?.IsProceed}, relicNull={option?.Relic is null}).");
             return false;
         }
 

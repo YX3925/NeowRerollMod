@@ -77,7 +77,7 @@ internal static class EventOptionClickPatch
     {
         __state = null;
         // The original returns early for locked options; do NOT take the selection lock first.
-        if (option is null || option.IsLocked || option.IsProceed || option.Relic is null) return true;
+        if (option is null || option.IsLocked) return true;
         if (__instance.Layout is not NAncientEventLayout layout ||
             NeowNative.GetNeow(layout) is not Neow model ||
             NeowRerollRuntime.Bridge is not { } bridge) return true;

@@ -157,8 +157,15 @@ public sealed class LocalRerollBridge : IRerollBridge
         out LocalChoiceTicket? ticket)
     {
         ticket = null;
-        if (model is null || !IsSingleplayerContext(model))
+        if (model is null ||
+            !IsSingleplayerContext(model) ||
+            option is null ||
+            option.IsLocked ||
+            option.IsProceed ||
+            option.Relic is null)
+        {
             return true;
+        }
 
         if (NeowMeasuredReflow.IsPending(layout))
             return false;
