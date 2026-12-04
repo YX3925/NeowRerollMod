@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Neow reroll draft configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "seed", "rules", "ui"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "seed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["domain", "algorithmVersion"],
+      "properties": {
+        "domain": { "type": "string", "minLength": 1 },
+        "algorithmVersion": { "const": 1 }
+      }
+    },
+    "rules": {
+      "type": "object", "additionalProperties": false,
+      "required": ["maxRerolls", "allowModifierRuns", "allowDebugOverride"],
+      "properties": {
+        "maxRerolls": { "type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615 },
+        "allowModifierRuns": { "const": false },
+        "allowDebugOverride": { "const": false }
+      }
+    },
+    "ui": {
+      "type": "object", "additionalProperties": false,
+      "required": ["hotkey", "ctrl", "alt", "shift", "meta", "showButton", "buttonText", "buttonAnchor", "buttonOffsetX", "buttonOffsetY", "buttonMinWidth", "buttonMinHeight"],
+      "properties": {
+        "hotkey": { "type": "string", "minLength": 1 },
+        "ctrl": { "type": "boolean" }, "alt": { "type": "boolean" },
+        "shift": { "type": "boolean" }, "meta": { "type": "boolean" },
+        "showButton": { "type": "boolean" },
+        "buttonText": { "type": "string", "minLength": 1 },
+        "buttonAnchor": { "type": "string", "minLength": 1 },
+        "buttonOffsetX": { "type": "number" }, "buttonOffsetY": { "type": "number" },
+        "buttonMinWidth": { "type": "number", "exclusiveMinimum": 0 },
+        "buttonMinHeight": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "layout": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "bottomGap": { "type": "number", "minimum": 0 },
+        "tolerance": { "type": "number", "exclusiveMinimum": 0 },
+        "stableSamples": { "type": "integer", "minimum": 2 },
+        "maxSamples": { "type": "integer", "minimum": 2 }
+      }
+    }
+  }
+}

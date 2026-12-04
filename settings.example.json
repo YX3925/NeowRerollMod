@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "seed": {
+    "domain": "NeowRerollDraft/standard-options",
+    "algorithmVersion": 1
+  },
+  "rules": {
+    "maxRerolls": null,
+    "allowModifierRuns": false,
+    "allowDebugOverride": false
+  },
+  "ui": {
+    "hotkey": "R",
+    "ctrl": false,
+    "alt": false,
+    "shift": false,
+    "meta": false,
+    "showButton": false,
+    "buttonText": "刷新涅奥选项",
+    "buttonAnchor": "TopRight",
+    "buttonOffsetX": -240,
+    "buttonOffsetY": 24,
+    "buttonMinWidth": 210,
+    "buttonMinHeight": 44
+  },
+  "layout": {
+    "bottomGap": 12,
+    "tolerance": 0.5,
+    "stableSamples": 2,
+    "maxSamples": 12
+  }
+}

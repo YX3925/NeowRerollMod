@@ -1,0 +1,4 @@
+# Place proprietary game assemblies here for local build:
+# - sts2.dll
+# - GodotSharp.dll
+# - 0Harmony.dll

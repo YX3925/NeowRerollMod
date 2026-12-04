@@ -1,0 +1,23 @@
+# Build results
+bin/
+obj/
+dist/
+
+# Game and third-party binaries (Proprietary STS2 assemblies)
+lib/*.dll
+lib/*.pdb
+!lib/.gitkeep
+
+# User / IDE specific files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store

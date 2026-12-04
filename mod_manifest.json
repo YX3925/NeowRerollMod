@@ -1,0 +1,9 @@
+{
+  "id": "NeowRerollMod",
+  "name": "Neow Reroll Mod",
+  "version": "0.1.0",
+  "author": "YX3925",
+  "description": "Quick reroll for Neow initial choices in Slay the Spire 2.",
+  "has_dll": true,
+  "has_pck": false
+}
