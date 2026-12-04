@@ -276,6 +276,34 @@ internal sealed class NeowVisitCoordinator
         return false;
     }
 
+    // Role-aware inbound remote choice gate shared by Host pre-relay (PreCheckHostInboundOptionChoice)
+    // and EventSynchronizer dispatch (HandleInboundRemoteOptionChoice):
+    // - Host ONLY allows a remote choice when VisitState == Active and the owner is Idle with no
+    //   in-flight transaction (i.e. all roster AppliedAcks collected and Resume issued). Host must
+    //   never relay or execute a choice while waiting in AppliedAwaitResume.
+    // - Passive Client copies rely on Host having already gated the choice, so they retain the
+    //   local-commit-awaiting-Resume and gen-0 VerifiedAwaitReady relaxations.
+    private bool IsInboundRemoteChoiceAllowed(OwnerState owner)
+    {
+        if (_isHost)
+        {
+            return VisitState == NeowVisitState.Active &&
+                   owner.Phase == NeowOwnerTxPhase.Idle &&
+                   owner.ActiveTx is null;
+        }
+
+        return (VisitState == NeowVisitState.Active &&
+                owner.Phase == NeowOwnerTxPhase.Idle &&
+                owner.ActiveTx is null) ||
+               (VisitState == NeowVisitState.Active &&
+                owner.Phase == NeowOwnerTxPhase.AppliedAwaitResume &&
+                owner.ActiveTx is { HasLocalCommitted: true }) ||
+               (VisitState == NeowVisitState.VerifiedAwaitReady &&
+                owner.Phase == NeowOwnerTxPhase.Idle &&
+                owner.ActiveTx is null &&
+                owner.CurrentGeneration == 0UL);
+    }
+
     // Read-only Host pre-relay check invoked BEFORE NetHostGameService.BroadcastMessage forwards OptionIndexChosenMessage.
     // Does not lock the owner choice (EventSynchronizer.HandleEventOptionChosenMessage Prefix locks it after relay),
     // but immediately blocks/faults duplicate, conflicting, or illegal-phase choices so other peers never receive them.
@@ -286,6 +314,14 @@ internal sealed class NeowVisitCoordinator
 
         if (VisitState == NeowVisitState.Faulted)
             return InboundChoiceDisposition.FaultBlocked;
+
+        if (!_isHost)
+        {
+            TriggerFault(NeowWireReason.InvalidPhase,
+                $"PreCheckHostInboundOptionChoice invoked on non-Host coordinator (role={RoleLabel}, sender={senderId}, index={index}).",
+                null, null);
+            return InboundChoiceDisposition.FaultBlocked;
+        }
 
         if (senderId == _localNetId)
         {
@@ -302,16 +338,13 @@ internal sealed class NeowVisitCoordinator
         if (TryClassifyCompletedRemoteChoice(senderId, index, out var completedDisp))
             return completedDisp;
 
-        bool allowed =
-            (VisitState == NeowVisitState.Active && owner.Phase == NeowOwnerTxPhase.Idle) ||
-            (VisitState == NeowVisitState.Active && owner.Phase == NeowOwnerTxPhase.AppliedAwaitResume &&
-             owner.ActiveTx is { HasLocalCommitted: true }) ||
-            (VisitState == NeowVisitState.VerifiedAwaitReady && owner.Phase == NeowOwnerTxPhase.Idle && owner.CurrentGeneration == 0UL);
-
-        if (!allowed)
+        if (!IsInboundRemoteChoiceAllowed(owner))
         {
+            string appliedAcks = owner.ActiveTx is { } atx
+                ? $"{atx.AppliedAcks.Count}/{_roster.Count}"
+                : "none";
             TriggerFault(NeowWireReason.InvalidPhase,
-                $"Host pre-relay rejected OptionIndexChosenMessage from owner {senderId} (index={index}) in visit={VisitState}, ownerPhase={owner.Phase}, gen={owner.CurrentGeneration}.",
+                $"Host pre-relay rejected OptionIndexChosenMessage from owner {senderId} (index={index}) in visit={VisitState}, ownerPhase={owner.Phase}, gen={owner.CurrentGeneration}, hasActiveTx={owner.ActiveTx is not null}, appliedAcks={appliedAcks}.",
                 owner, owner.ActiveTx);
             return InboundChoiceDisposition.FaultBlocked;
         }
@@ -448,10 +481,10 @@ internal sealed class NeowVisitCoordinator
         if (!_owners.TryGetValue(ownerNetId, out var owner))
             return false;
 
-        if (owner.Phase != NeowOwnerTxPhase.Idle)
+        if (owner.Phase != NeowOwnerTxPhase.Idle || owner.ActiveTx is not null)
         {
             Log.Info($"[NeowRerollMod] choice-gate: role={RoleLabel}, owner={ownerNetId}, slot={owner.SlotIndex}, " +
-                     $"gen={owner.CurrentGeneration}, phase={owner.Phase}, index={index}, rejected=phase-not-idle");
+                     $"gen={owner.CurrentGeneration}, phase={owner.Phase}, hasActiveTx={owner.ActiveTx is not null}, index={index}, rejected=phase-not-idle");
             return false;
         }
 
@@ -492,35 +525,16 @@ internal sealed class NeowVisitCoordinator
             return InboundChoiceDisposition.FaultBlocked;
         }
 
-        if (owner.Phase is NeowOwnerTxPhase.ChoiceSubmitted or NeowOwnerTxPhase.Finished)
+        if (TryClassifyCompletedRemoteChoice(senderId, index, out var completedDisp))
+            return completedDisp;
+
+        if (!IsInboundRemoteChoiceAllowed(owner))
         {
-            if (owner.ChosenOptionIndex == index && owner.ChosenGeneration == owner.CurrentGeneration)
-            {
-                Log.Info($"[NeowRerollMod] native-choice: role={RoleLabel}, owner={senderId}, slot={owner.SlotIndex}, " +
-                         $"gen={owner.CurrentGeneration}, index={index}, action=discard-duplicate");
-                return InboundChoiceDisposition.DiscardDuplicate;
-            }
-
+            string appliedAcks = owner.ActiveTx is { } atx
+                ? $"{atx.AppliedAcks.Count}/{_roster.Count}"
+                : "none";
             TriggerFault(NeowWireReason.InvalidPhase,
-                $"Conflicting remote option index {index} for owner {senderId} (already chose {owner.ChosenOptionIndex} at gen {owner.ChosenGeneration}).",
-                owner, null);
-            return InboundChoiceDisposition.FaultBlocked;
-        }
-
-        // Allowed inbound remote choice windows (Section 2.3 & 3.3 #3):
-        // 1. Active + Idle
-        // 2. Active + AppliedAwaitResume (local copy already committed this generation; Resume simply arrived slightly later)
-        // 3. VerifiedAwaitReady + Idle at gen 0 (local copy verified baseline; VisitReady simply arrived slightly later)
-        bool allowed =
-            (VisitState == NeowVisitState.Active && owner.Phase == NeowOwnerTxPhase.Idle) ||
-            (VisitState == NeowVisitState.Active && owner.Phase == NeowOwnerTxPhase.AppliedAwaitResume &&
-             owner.ActiveTx is { HasLocalCommitted: true }) ||
-            (VisitState == NeowVisitState.VerifiedAwaitReady && owner.Phase == NeowOwnerTxPhase.Idle && owner.CurrentGeneration == 0UL);
-
-        if (!allowed)
-        {
-            TriggerFault(NeowWireReason.InvalidPhase,
-                $"Inbound native choice from owner {senderId} (index={index}) rejected in visit={VisitState}, ownerPhase={owner.Phase}, gen={owner.CurrentGeneration}.",
+                $"Inbound native choice ({RoleLabel}) from owner {senderId} (index={index}) rejected in visit={VisitState}, ownerPhase={owner.Phase}, gen={owner.CurrentGeneration}, hasActiveTx={owner.ActiveTx is not null}, appliedAcks={appliedAcks}.",
                 owner, owner.ActiveTx);
             return InboundChoiceDisposition.FaultBlocked;
         }

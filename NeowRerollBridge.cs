@@ -73,8 +73,10 @@ public sealed class NeowRerollBridge : IRerollBridge
     public RerollBlockReason GetRequestBlockReason(Neow? model)
     {
         if (model is null) return RerollBlockReason.NoModel;
-        if (_multiplayer.HasScopeForModel(model))
+        if (_multiplayer.IsControlledModel(model))
             return _multiplayer.GetRequestBlockReason(model);
+        if (_multiplayer.HasScopeForModel(model))
+            return RerollBlockReason.UnsupportedContext;
         if (LocalRerollBridge.IsSingleplayerContext(model))
             return _local.GetRequestBlockReason(model);
         if (!NeowMultiplayerCompatibility.IsMpPatchesInstalled &&
@@ -86,19 +88,24 @@ public sealed class NeowRerollBridge : IRerollBridge
     public bool IsAwaitingProtocolResume(Neow model)
     {
         if (model is null) return false;
-        return _multiplayer.HasScopeForModel(model) && _multiplayer.IsAwaitingProtocolResume(model);
+        return _multiplayer.IsControlledModel(model) && _multiplayer.IsAwaitingProtocolResume(model);
     }
 
     public bool IsAsyncMultiplayerModel(Neow model)
     {
-        return model is not null && _multiplayer.HasScopeForModel(model);
+        return model is not null && _multiplayer.IsControlledModel(model);
     }
 
     public bool TryRequest(Neow model)
     {
         if (model is null) return false;
-        if (_multiplayer.HasScopeForModel(model))
+        if (_multiplayer.IsControlledModel(model))
             return _multiplayer.TryRequest(model);
+        if (_multiplayer.HasScopeForModel(model))
+        {
+            Log.Info($"[NeowRerollMod] bridge-rejected: {RerollBlockReason.UnsupportedContext}");
+            return false;
+        }
         if (LocalRerollBridge.IsSingleplayerContext(model))
             return _local.TryRequest(model);
 
@@ -115,7 +122,7 @@ public sealed class NeowRerollBridge : IRerollBridge
     {
         ticket = null;
         if (model is null) return true;
-        if (_multiplayer.HasScopeForModel(model))
+        if (_multiplayer.IsControlledModel(model))
             return _multiplayer.TryPrepareUiChoice(model, option, index, layout, out ticket);
         if (LocalRerollBridge.IsSingleplayerContext(model))
             return _local.TryPrepareUiChoice(model, option, index, layout, out ticket);
@@ -135,7 +142,7 @@ public sealed class NeowRerollBridge : IRerollBridge
     {
         try
         {
-            if (model is not null && _multiplayer.HasScopeForModel(model))
+            if (model is not null && _multiplayer.IsControlledModel(model))
                 _multiplayer.NotifyFault(model, exception);
             else if (model is not null && LocalRerollBridge.IsSingleplayerContext(model))
                 _local.NotifyFault(model, exception);

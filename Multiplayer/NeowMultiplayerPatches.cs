@@ -28,41 +28,85 @@ internal static class NeowMultiplayerPatches
     // launches fail closed even if MP runtime patching fails and rolls back.
     internal const string CapabilityGateHarmonyId = "NeowRerollMod.CapabilityGate";
     internal const string MultiplayerHarmonyId = "NeowRerollMod.Multiplayer";
+    internal const int ExpectedCapabilityGatePatchCount = 5;
+
+    internal static bool IsCapabilityGateComplete { get; private set; }
+    internal static string? CapabilityGateError { get; private set; }
 
     internal static void InstallCapabilityGate(Harmony capHarmony)
     {
         ArgumentNullException.ThrowIfNull(capHarmony);
-        NeowNative.CapabilityGateBindings gate = NeowNative.TryResolveCapabilityGate();
+        InstallCapabilityGate(capHarmony, NeowNative.TryResolveCapabilityGate());
+    }
+
+    internal static void InstallCapabilityGate(Harmony capHarmony, NeowNative.CapabilityGateBindings gate)
+    {
+        ArgumentNullException.ThrowIfNull(capHarmony);
+        ArgumentNullException.ThrowIfNull(gate);
+
+        IsCapabilityGateComplete = false;
+        CapabilityGateError = null;
+
         int installedCount = 0;
+        var failedTargets = new List<string>();
 
         if (TryPatchGate(capHarmony, gate.PeerVersionInfoLocalDefault,
             "PeerVersionInfo.LocalDefault", postfix: Method(nameof(PeerVersionInfoLocalDefaultPostfix))))
             installedCount++;
+        else
+            failedTargets.Add("PeerVersionInfo.LocalDefault");
 
         if (TryPatchGate(capHarmony, gate.StartRunLobbyHandleJoinRequest,
             "StartRunLobby.HandleClientLobbyJoinRequestMessage", prefix: Method(nameof(StartRunLobbyHandleJoinRequestPrefix))))
             installedCount++;
+        else
+            failedTargets.Add("StartRunLobby.HandleClientLobbyJoinRequestMessage");
 
         if (TryPatchGate(capHarmony, gate.StartRunLobbyBeginRunForAllPlayers,
             "StartRunLobby.BeginRunForAllPlayers", prefix: Method(nameof(StartRunLobbyBeginRunForAllPlayersPrefix))))
             installedCount++;
+        else
+            failedTargets.Add("StartRunLobby.BeginRunForAllPlayers");
 
         if (TryPatchGate(capHarmony, gate.NGameStartNewMultiplayerRun,
             "NGame.StartNewMultiplayerRun", prefix: Method(nameof(NGameStartNewMultiplayerRunPrefix))))
             installedCount++;
+        else
+            failedTargets.Add("NGame.StartNewMultiplayerRun");
 
         if (TryPatchGate(capHarmony, gate.RunManagerSetUpNewMultiplayer,
             "RunManager.SetUpNewMultiplayer",
             prefix: Method(nameof(RunManagerSetUpNewMultiplayerPrefix)),
             finalizer: Method(nameof(RunManagerSetUpNewMultiplayerFinalizer))))
             installedCount++;
+        else
+            failedTargets.Add("RunManager.SetUpNewMultiplayer");
 
-        Log.Info($"[NeowRerollMod] Capability gate patch group installed ({CapabilityGateHarmonyId}, count={installedCount}/5).");
+        if (installedCount == ExpectedCapabilityGatePatchCount && failedTargets.Count == 0)
+        {
+            IsCapabilityGateComplete = true;
+            CapabilityGateError = null;
+            Log.Info($"[NeowRerollMod] Capability gate patch group installed ({CapabilityGateHarmonyId}, count={installedCount}/{ExpectedCapabilityGatePatchCount}).");
+            return;
+        }
+
+        IsCapabilityGateComplete = false;
+        CapabilityGateError = $"capability-gate-incomplete ({installedCount}/{ExpectedCapabilityGatePatchCount}; failed=[{string.Join(", ", failedTargets)}])";
+        NeowMultiplayerCompatibility.SetMultiplayerPatchesState(installed: false, error: CapabilityGateError);
+        Log.Error($"[NeowRerollMod] Capability gate patch group incomplete ({CapabilityGateHarmonyId}, count={installedCount}/{ExpectedCapabilityGatePatchCount}); multiplayer marked unavailable; failed=[{string.Join(", ", failedTargets)}].");
     }
 
     internal static void Install(Harmony mpHarmony)
     {
         ArgumentNullException.ThrowIfNull(mpHarmony);
+
+        if (!IsCapabilityGateComplete)
+        {
+            string gateErr = CapabilityGateError ?? "capability-gate-not-installed";
+            NeowMultiplayerCompatibility.SetMultiplayerPatchesState(installed: false, error: gateErr);
+            throw new InvalidOperationException(
+                $"[NeowRerollMod] Refusing to enable multiplayer runtime because capability gate is incomplete: {gateErr}");
+        }
 
         // Validate all required native MP signatures upfront before modifying any method.
         NeowNative.MultiplayerBindings b = NeowNative.ValidateMultiplayer();
