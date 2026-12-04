@@ -72,8 +72,14 @@ public static class ModEntry
             harmony.PatchAll(Assembly.GetExecutingAssembly());
             NeowInputRouter.LogStartup(harmony);
 
-            // 7. Independently mount multiplayer Harmony patch group.
-            // If MP signature validation or patching fails, SP remains completely functional and MP advertises unavailable.
+            // 7. Install minimal capability gate first so PeerVersionInfo.LocalDefault() still emits
+            // NeowRerollProtocol-unavailable and standard MP launch fails closed even if MP runtime patches fail.
+            var capHarmony = new Harmony(NeowMultiplayerPatches.CapabilityGateHarmonyId);
+            NeowMultiplayerPatches.InstallCapabilityGate(capHarmony);
+
+            // 8. Independently mount multiplayer runtime Harmony patch group.
+            // If MP signature validation or patching fails, SP remains completely functional while the
+            // capability gate keeps advertising unavailable and blocks standard multiplayer runs.
             try
             {
                 var mpHarmony = new Harmony(NeowMultiplayerPatches.MultiplayerHarmonyId);
@@ -82,7 +88,7 @@ public static class ModEntry
             catch (Exception mpEx)
             {
                 NeowMultiplayerCompatibility.SetMultiplayerPatchesState(installed: false, error: mpEx.Message);
-                Log.Error($"[NeowRerollMod] Multiplayer patch initialization failed; singleplayer mode remains active: {mpEx}");
+                Log.Error($"[NeowRerollMod] Multiplayer patch initialization failed; singleplayer mode remains active while MP capability gate advertises unavailable: {mpEx}");
             }
 
             _initialized = true;

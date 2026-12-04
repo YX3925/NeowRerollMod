@@ -35,6 +35,8 @@ internal sealed record CompatibilitySnapshot(
     int ProtocolMessageId,
     int OptionIndexChosenMessageId,
     int JoinRequestMessageId,
+    int JoinResponseMessageId,
+    int InitialGameInfoMessageId,
     string GameDllMvid,
     byte[] ModDllSha256,
     byte[] WireMapHash,
@@ -146,7 +148,8 @@ internal static class NeowMultiplayerCompatibility
         {
             Log.Info($"[NeowRerollMod] message-table: ready count={snap!.MessageCount}, " +
                      $"protocolId={snap.ProtocolMessageId}, optionChosenId={snap.OptionIndexChosenMessageId}, " +
-                     $"joinRequestId={snap.JoinRequestMessageId}, gameMvid={snap.GameDllMvid}, " +
+                     $"joinRequestId={snap.JoinRequestMessageId}, joinResponseId={snap.JoinResponseMessageId}, " +
+                     $"initialGameInfoId={snap.InitialGameInfoMessageId}, gameMvid={snap.GameDllMvid}, " +
                      $"marker={snap.LobbyMarker}");
         }
         else
@@ -206,6 +209,8 @@ internal static class NeowMultiplayerCompatibility
             int protocolId = MessageTypes.TypeToId<NeowRerollProtocolMessageV1>();
             int optionId = MessageTypes.TypeToId<OptionIndexChosenMessage>();
             int joinReqId = MessageTypes.TypeToId<ClientLobbyJoinRequestMessage>();
+            int joinRespId = MessageTypes.TypeToId<ClientLobbyJoinResponseMessage>();
+            int initialInfoId = MessageTypes.TypeToId<InitialGameInfoMessage>();
 
             var seenTypes = new HashSet<Type>();
             var seenIdentities = new HashSet<string>(StringComparer.Ordinal);
@@ -297,6 +302,24 @@ internal static class NeowMultiplayerCompatibility
                 return false;
             }
 
+            if (!MessageTypes.TryGetMessageType(joinRespId, out Type? joinRespRoundTrip) ||
+                joinRespRoundTrip != typeof(ClientLobbyJoinResponseMessage))
+            {
+                _cachedSnapshotError = $"join-response-id-roundtrip-failed: id={joinRespId}.";
+                LogTableFailureOnce(_cachedSnapshotError);
+                error = _cachedSnapshotError;
+                return false;
+            }
+
+            if (!MessageTypes.TryGetMessageType(initialInfoId, out Type? initialInfoRoundTrip) ||
+                initialInfoRoundTrip != typeof(InitialGameInfoMessage))
+            {
+                _cachedSnapshotError = $"initial-game-info-id-roundtrip-failed: id={initialInfoId}.";
+                LogTableFailureOnce(_cachedSnapshotError);
+                error = _cachedSnapshotError;
+                return false;
+            }
+
             string gameDllMvid = typeof(MessageTypes).Module.ModuleVersionId.ToString("D");
             if (!TryComputeAssemblySha256(modAssembly, out byte[] modDllSha256, out string? hashError))
             {
@@ -318,6 +341,8 @@ internal static class NeowMultiplayerCompatibility
                 protocolId,
                 optionId,
                 joinReqId,
+                joinRespId,
+                initialInfoId,
                 gameDllMvid,
                 modDllSha256,
                 wireMapHash,
@@ -628,7 +653,8 @@ internal static class NeowMultiplayerCompatibility
         _tableLoggedForCache = true;
         Log.Info($"[NeowRerollMod] message-table: count={snap.MessageCount}, " +
                  $"protocolId={snap.ProtocolMessageId}, optionChosenId={snap.OptionIndexChosenMessageId}, " +
-                 $"joinRequestId={snap.JoinRequestMessageId}, gameMvid={snap.GameDllMvid}, " +
+                 $"joinRequestId={snap.JoinRequestMessageId}, joinResponseId={snap.JoinResponseMessageId}, " +
+                 $"initialGameInfoId={snap.InitialGameInfoMessageId}, gameMvid={snap.GameDllMvid}, " +
                  $"modSha256={Convert.ToHexString(snap.ModDllSha256)}, " +
                  $"wireMapHash={Convert.ToHexString(snap.WireMapHash)}, marker={snap.LobbyMarker}");
     }

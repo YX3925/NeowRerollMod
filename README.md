@@ -5,47 +5,43 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A quality-of-life mod for **Slay the Spire 2** (v0.2.0) that lets you reroll Neow's initial blessing choices directly on the opening event screen with a single hotkey (default: `R`) in both **Singleplayer** and **Cooperative Multiplayer**.
+A quality-of-life mod for **Slay the Spire 2** that lets you reroll Neow's initial blessing choices directly on the opening event screen with a configurable hotkey (default: `R`).
+
+> **Development Branch Status (`feat/multiplayer-v0.2` / Unreleased)**:
+> - **v0.1.0** (on `main`) is the current released Singleplayer version.
+> - **v0.2.0 (Cooperative Multiplayer, Scheme B)** on `feat/multiplayer-v0.2` is **implemented and offline-verified** against `sts2.dll` (MVID `c0f649b8-8d57-4a9c-8b07-21aece97dca0`) via `.NET 9 Release` build, native `PacketWriter`/`PacketReader` wire & truncation tests, Harmony patch-group tests, and simulated-transport state-machine tests.
+> - **Live two-instance multiplayer verification** (ENet and Steam transports, T03 / T05–T10, native post-room & first-combat checksums, and visual layout screenshots) is **pending** before an official v0.2.0 release package is published.
 
 ---
 
 ## Features
 
-- **Instant Hotkey Reroll (SP & Co-op MP)**: Press `R` during the opening Neow event (works during dialogue or once options are visible) to generate a fresh set of standard Neow options without restarting the run.
-- **Per-Owner Independent Multiplayer Arbitration (Scheme B)**:
+- **Hotkey Reroll (SP & Co-op MP)**: Press `R` during the opening Neow event (works during dialogue or once options are visible) to generate a fresh set of standard Neow options without restarting the run.
+- **Per-Owner Independent Multiplayer Arbitration (Scheme B — Implemented, Pending Live Acceptance)**:
   - Each player's Neow options, reroll generation, and selection lock operate independently — Player A rerolling does not block Player B from rerolling or picking a blessing.
   - All peers execute a Host-arbitrated two-phase protocol (`Request` → `Prepare` → `DigestAck` → `Commit` → `AppliedAck` → `Resume`) over a single custom `INetMessage` (`NeowRerollProtocolMessageV1`), verifying identical 32-byte candidate digests before committing to every simulated copy.
-  - Fail-closed safety: any digest divergence, invalid phase, publication exception, timeout, or peer disconnect during an active visit freezes interaction and disconnects cleanly instead of risking silent desync.
-- **Strict Lobby Compatibility Guard**:
-  - Automatically appends a SHA-256 compatibility marker (`NeowRerollProtocol-<64HEX>`) to `PeerVersionInfo.LocalDefault().gameplayAffectingMods` binding game build MVID, Mod DLL SHA-256, frozen gameplay config hash, and the complete `MessageTypes` wire table.
-  - Rejects mismatched clients at lobby admission (`NetError.ModMismatch`) before any custom gameplay packet is sent. UI/layout preferences (`hotkey`, `showButton`, `layout`) may differ freely per player.
+  - Fail-closed protocol handling: on digest divergence, invalid phase, synchronous publication failure, timeout, or peer disconnect during an active controlled Neow visit, the mod freezes controlled interaction and schedules a disconnect instead of continuing in a diverged state.
+- **Lobby & Run-Setup Compatibility Gate**:
+  - Appends a SHA-256 compatibility marker (`NeowRerollProtocol-<64HEX>`, or `NeowRerollProtocol-unavailable` if MP patches/config/table are unavailable) to `PeerVersionInfo.LocalDefault().gameplayAffectingMods` binding game build MVID, Mod DLL SHA-256, frozen gameplay config hash, and the complete `MessageTypes` wire table.
+  - Rejects mismatched clients at lobby admission (`NetError.ModMismatch`) and aborts incompatible standard multiplayer run startup (`NGame.StartNewMultiplayerRun` / `RunManager.SetUpNewMultiplayer`) before any custom gameplay packet is sent. UI/layout preferences (`hotkey`, `showButton`, `layout`) may differ freely per player.
+  - **Matching gameplay mod stack prerequisite**: v0.2.0 requires all peers to run a matching gameplay mod stack (`affects_gameplay: true`). If peers load heterogeneous third-party gameplay mods that add `INetMessage` types sorting ahead of native handshake messages (`ClientLobbyJoinRequestMessage`, `ClientLobbyJoinResponseMessage`, `InitialGameInfoMessage`), native handshake decoding may fail before the Mod's `PeerVersionInfo` check runs.
 - **Deterministic & Non-Intrusive RNG**:
   - Derives a separate per-generation seed via SHA-256 from the run seed, frozen native player slot, structured event visit key, and reroll generation.
-  - Temporarily swaps only the event-local `Rng` during candidate preparation and restores both `_generatedOptions` and `Rng` immediately, leaving the main run RNG untouched and compatible with native post-room checksums.
+  - Temporarily swaps only the event-local `Rng` during candidate preparation and restores both `_generatedOptions` and `Rng` independently in `finally`, leaving the main run RNG untouched.
 - **Native Game Flow Preserved**:
   - Generates options through the game's native `GenerateInitialOptionsWrapper()` and updates both `_generatedOptions` and `CurrentOptions` with the exact same `EventOption` instances.
   - Never manually grants relics, alters native checksums, or modifies save serialization.
 - **Measured Layout Reflow**:
-  - `NeowMeasuredReflow` samples actual rendered button bounds on `RenderingServer.FramePreDraw` and shifts the content container back into the visible area so the third option is never clipped. In multiplayer, only the local owner's refresh triggers reflow.
+  - Preserves v0.1.0 `NeowMeasuredReflow`, which samples rendered button bounds on `RenderingServer.FramePreDraw` and adjusts the content container to prevent bottom clipping of the third option (verified via `measured-reflow complete` logs and live layout screenshots). In multiplayer, only the local owner's refresh triggers reflow.
 - **Selection Mutual Exclusion**:
-  - Synchronous pre-clear UI click tickets (`OptionButtonClicked`) plus `EventSynchronizer.ChooseLocalOption` and `HandleEventOptionChosenMessage` gates prevent stale button clicks, overlapping rerolls, and out-of-phase native choices.
+  - Synchronous pre-clear UI click tickets (`OptionButtonClicked`) plus `EventSynchronizer.ChooseLocalOption`, `HandleEventOptionChosenMessage`, and Host pre-relay ingress checks block stale button clicks, overlapping rerolls, and out-of-phase native choices.
 
 ---
 
-## Installation (Prebuilt Release)
+## Installation
 
-1. Download `NeowRerollMod-v0.2.0.zip` from the [Releases](https://github.com/YX3925/NeowRerollMod/releases) page.
-2. Extract the `NeowRerollMod/` folder into your Slay the Spire 2 `mods/` directory so the layout looks like:
-   ```text
-   <Slay the Spire 2>/
-   └── mods/
-       └── NeowRerollMod/
-           ├── NeowRerollMod.dll
-           ├── mod_manifest.json
-           └── settings.json
-   ```
-3. For cooperative multiplayer, **every player must install the exact same release package and keep identical gameplay settings** (`seed`, `rules`, `network`). Each player may independently customize `ui` and `layout`.
-4. Launch the game with mods enabled, start a new standard run, and press `R` at Neow.
+- **Released Singleplayer Build (v0.1.0)**: Download `NeowRerollMod-v0.1.0.zip` from the [Releases](https://github.com/YX3925/NeowRerollMod/releases) page and extract `NeowRerollMod/` into `<Slay the Spire 2>/mods/`.
+- **Development Multiplayer Build (`feat/multiplayer-v0.2` / Unreleased)**: No prebuilt v0.2.0 ZIP is published yet. Build from source below to test multiplayer locally. Every player in a standard cooperative lobby must use the **same build, matching gameplay mod stack, and identical gameplay settings** (`seed`, `rules`, `network`).
 
 ---
 
@@ -54,7 +50,7 @@ A quality-of-life mod for **Slay the Spire 2** (v0.2.0) that lets you reroll Neo
 ### Prerequisites
 
 - [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)
-- A local copy of **Slay the Spire 2**
+- A local copy of **Slay the Spire 2** (verified build: `sts2.dll` MVID `c0f649b8-8d57-4a9c-8b07-21aece97dca0`)
 
 ### Steps
 
@@ -134,41 +130,42 @@ The mod reads `settings.json` (or falls back to `settings.example.json` / built-
 
 ```text
 NeowRerollMod/
-├── ModEntry.cs                                # [ModInitializer] entry point, frozen config, SP + MP Harmony setup
+├── ModEntry.cs                                # [ModInitializer] entry point, frozen config, SP + CapabilityGate + MP Harmony setup
 ├── NeowRerollBridge.cs                        # Composite SP/MP router implementing IRerollBridge
 ├── LocalRerollBridge.cs                       # Singleplayer IRerollBridge implementation
 ├── RerollContracts.cs                         # IRerollBridge, RerollBlockReason, LocalChoiceTicket, runtime holder
 ├── RerollSession.cs                           # UI-independent per-owner state machine (Reserve → Prepare → Commit)
 ├── RerollDeterminism.cs                       # Versioned SHA-256 seed derivation, config/visit/option digests
-├── NeowNative.cs                              # Startup-validated reflection bindings (SP + MP)
+├── NeowNative.cs                              # Startup-validated reflection bindings (SP + CapabilityGate + MP)
 ├── NeowRerollPatches.cs                       # Core observer, input, refresh, exit, and click-ticket Harmony patches
 ├── NeowInputRouter.cs                         # Managed input router with async MP Resume + reflow dual gate
-├── NeowMeasuredReflow.cs                      # FramePreDraw geometric measurement and bottom-clipping fix
+├── NeowMeasuredReflow.cs                      # FramePreDraw geometric measurement and bottom-clipping fix (unchanged from v0.1.0)
 ├── Multiplayer/
-│   ├── NeowRerollProtocolMessageV1.cs         # Single INetMessage/IRunLocationTargetedMessage + ingress validation
+│   ├── NeowRerollProtocolMessageV1.cs         # Single INetMessage/IRunLocationTargetedMessage + bit-bounded ingress validation
 │   ├── NeowMultiplayerCompatibility.cs        # Wire-map fingerprint, protocol marker, lobby & setup roster checks
 │   ├── NeowRerollTransaction.cs               # Pure simulation-thread visit & per-owner transaction coordinator
 │   ├── MultiplayerRerollBridge.cs             # Scope lifecycle, early-packet staging, tombstones, choice arbitration
-│   └── NeowMultiplayerPatches.cs              # Independent explicit-signature multiplayer Harmony patch group
-├── mod_manifest.json                          # Slay the Spire 2 mod manifest (v0.2.0, affects_gameplay: true)
+│   └── NeowMultiplayerPatches.cs              # Independent CapabilityGate + Multiplayer Harmony patch groups
+├── mod_manifest.json                          # Slay the Spire 2 mod manifest (0.2.0 dev, affects_gameplay: true)
 ├── settings.json                              # Default runtime configuration
 ├── settings.example.json                      # Example configuration template
 ├── settings.schema.json                       # JSON Schema (v1, backward-compatible optional network section)
 ├── NeowRerollMod.csproj                       # .NET 9 project file
 ├── ARCHITECTURE.md                            # Technical architecture, protocol spec, and design invariants
-├── CHANGELOG.md                               # Release notes
+├── CHANGELOG.md                               # Release & development changelog
 └── lib/.gitkeep                               # Placeholder for local game assemblies
 ```
 
-For architectural rationale, wire protocol, and state-machine invariants, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+For architectural rationale, wire protocol, verified message table IDs, and state-machine invariants, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
-## Known Limitations (v0.2.0)
+## Known Limitations (v0.2.0 Development Scope)
 
 - **Fresh standard opening Neow only**: Multiplayer reroll applies only to new, standard, modifier-free, `DebugOption`-free cooperative runs. Runs with Modifiers, Daily/Custom modes, or pre-finished events pass through natively without arming multiplayer reroll.
 - **No save/load recovery, reconnect, or host migration**: Loading a saved multiplayer run, rejoining mid-run, or migrating host is outside v0.2.0 scope. After a disconnect or fault, start a new run to use multiplayer reroll again.
-- **Symmetric build & gameplay settings required**: All players in a standard lobby must use compatible v0.2.0 builds and identical gameplay settings (`seed`, `rules`, `network`).
+- **Matching build, gameplay mod stack & frozen gameplay settings required**: All players in a standard lobby must use the same v0.2.0 build, matching `affects_gameplay: true` mod stack, and identical gameplay settings (`seed`, `rules`, `network`).
+- **Pending live transport acceptance**: ENet and Steam live two-instance sessions are not yet signed off; offline verification covers Release build, wire/truncation checks, Harmony patch groups, and simulated transport trajectories.
 
 ---
 

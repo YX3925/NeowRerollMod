@@ -34,6 +34,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         public readonly bool IsHost;
         public readonly IReadOnlyList<RosterMember> FrozenRoster;
         public MultiplayerRunScope? CreatedScope;
+        public Exception? RegistrationFailure;
 
         public FreshMultiplayerIntent(
             RunState runState,
@@ -81,7 +82,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         public readonly bool IsHost;
         public readonly IReadOnlyList<RosterMember> FrozenRoster;
         public readonly Dictionary<ulong, int> SlotByNetId;
-        public readonly HashSet<RunLocation> TombstoneLocations = new();
+        // Value-type-only tombstones keyed by closed Neow RunLocation (zero model/session/coordinator references).
+        public readonly Dictionary<RunLocation, Dictionary<ulong, (int? ChosenOptionIndex, ulong? ChosenGeneration)>> TombstonesByLocation = new();
+        public readonly HashSet<Neow> BoundModels = new();
         public readonly ConcurrentQueue<string> DeferredThreadFaults = new();
 
         public MessageHandlerDelegate<NeowRerollProtocolMessageV1>? MessageHandler;
@@ -89,6 +92,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         public Action<ulong, NetErrorInfo>? ClientDisconnectedHandler;
 
         public bool HasConsumedOpeningNeowOpportunity;
+        // Persists across FaultScopeInternal (even when Staging is cleared) until room exit or scope teardown.
+        public bool IsOpeningNeowControlledActive;
+        public Neow? TrackedLocalNeow;
         public VisitStaging? Staging;
         public Dictionary<ulong, RerollSession> SessionsByOwner = new();
         public NeowVisitCoordinator? Coordinator;
@@ -158,7 +164,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
                 throw new InvalidOperationException($"Missing RerollSession for owner {ownerNetId}.");
             string hexDigest = Convert.ToHexString(agreedDigest);
             session.Commit(nextGeneration, hexDigest);
-            if (session.Generation != nextGeneration || !session.MatchesCurrentPage(agreedDigest))
+            if (session.Generation != nextGeneration || !session.VerifyLivePageIntegrity(agreedDigest))
                 throw new InvalidOperationException($"Post-commit invariant failed for owner {ownerNetId} at gen={nextGeneration}.");
         }
 
@@ -190,7 +196,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         public bool MatchesOwnerCurrentPage(ulong ownerNetId, byte[] expectedDigest)
         {
             return SessionsByOwner.TryGetValue(ownerNetId, out var session) &&
-                session.MatchesCurrentPage(expectedDigest);
+                session.VerifyLivePageIntegrity(expectedDigest);
         }
 
         public ulong DeriveOwnerSeed(ulong ownerNetId, ulong nextGeneration)
@@ -247,20 +253,108 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
 
     public event Action<Neow>? AvailabilityChanged;
 
+    internal int RegisteredScopeCount => _registeredScopeCount;
+    internal int UnregisteredScopeCount => _unregisteredScopeCount;
+    internal int ActiveScopeBalance => _registeredScopeCount - _unregisteredScopeCount;
+
     internal bool HasScopeForModel(Neow? model)
     {
         if (model is null) return false;
-        if (_modelBindings.TryGetValue(model, out _)) return true;
-        return model.Owner?.RunState is { } rs && _scopesByRunState.ContainsKey(rs);
+        if (_modelBindings.TryGetValue(model, out var binding))
+        {
+            if (!binding.Scope.IsDisposed)
+                return true;
+            _modelBindings.Remove(model);
+        }
+        return model.Owner?.RunState is { } rs &&
+               _scopesByRunState.TryGetValue(rs, out var scope) &&
+               !scope.IsDisposed;
     }
 
     internal bool HasActiveControlledVisit(INetGameService netService)
     {
         if (netService is null || !_scopesByNet.TryGetValue(netService, out var scope) || scope.IsDisposed)
             return false;
-        return scope.Staging is not null ||
+        return scope.IsOpeningNeowControlledActive ||
+               scope.Staging is not null ||
                (scope.Coordinator is { } coord && coord.VisitState != NeowVisitState.Closed) ||
+               scope.TombstonesByLocation.Count > 0 ||
                scope.IsRunFaulted;
+    }
+
+    // Read-only Host pre-relay pre-check invoked BEFORE NetHostGameService.BroadcastMessage forwards OptionIndexChosenMessage.
+    // Returns true to allow native relay + dispatch, false to block relay (either idempotent duplicate or fault).
+    internal bool PreCheckHostInboundOptionChoice(
+        INetGameService netService,
+        ulong senderId,
+        int optionIndex,
+        RunLocation location)
+    {
+        if (!IsOnMainThread() || netService is null || !_scopesByNet.TryGetValue(netService, out var scope) || scope.IsDisposed)
+            return true;
+
+        if (scope.TombstonesByLocation.TryGetValue(location, out var tombstoneChoices))
+        {
+            if (tombstoneChoices.TryGetValue(senderId, out var rec))
+            {
+                if (rec.ChosenOptionIndex == optionIndex)
+                {
+                    Log.Info($"[NeowRerollMod] host-pre-relay: discarded duplicate OptionIndexChosenMessage for closed Neow location {location} from {senderId} (index={optionIndex}).");
+                    return false;
+                }
+                if (rec.ChosenOptionIndex.HasValue)
+                {
+                    FaultScopeInternal(scope, NeowWireReason.InvalidPhase,
+                        $"Host pre-relay detected conflicting OptionIndexChosenMessage index={optionIndex} on closed Neow location {location} from {senderId} (recorded={rec.ChosenOptionIndex}).",
+                        NetError.StateDivergence);
+                    return false;
+                }
+            }
+
+            Log.Warn($"[NeowRerollMod] host-pre-relay: blocked late OptionIndexChosenMessage for closed Neow location {location} from {senderId}.");
+            return false;
+        }
+
+        if (scope.IsRunFaulted)
+        {
+            Log.Warn($"[NeowRerollMod] host-pre-relay: blocked OptionIndexChosenMessage on faulted run from {senderId}.");
+            return false;
+        }
+
+        if (scope.Staging is { } staging && (!staging.HasFrozenLocation || staging.FrozenLocation == location))
+        {
+            FaultScopeInternal(scope, NeowWireReason.InvalidPhase,
+                $"Host pre-relay rejected OptionIndexChosenMessage from {senderId} before opening Neow handshake converged.",
+                NetError.StateDivergence);
+            return false;
+        }
+
+        if (scope.Coordinator is not { } coord || coord.FrozenLocation != location)
+            return true; // Non-Neow or unrelated room -> native passthrough
+
+        InboundChoiceDisposition disposition = coord.PreCheckHostInboundOptionChoice(senderId, optionIndex);
+        if (disposition != InboundChoiceDisposition.AllowNative)
+            return false;
+
+        // Also validate Host's local model bounds & live page integrity before allowing relay to other peers.
+        if (!scope.SessionsByOwner.TryGetValue(senderId, out var session) ||
+            session.Model.IsFinished ||
+            optionIndex < 0 || optionIndex >= session.Model.CurrentOptions.Count)
+        {
+            coord.TriggerExternalFault(NeowWireReason.InvalidPhase,
+                $"Host pre-relay rejected out-of-range/finished OptionIndexChosenMessage index={optionIndex} for owner {senderId}.");
+            return false;
+        }
+
+        EventOption opt = session.Model.CurrentOptions[optionIndex];
+        if (opt is null || opt.IsLocked || opt.IsProceed || !session.VerifyLivePageIntegrity())
+        {
+            coord.TriggerExternalFault(NeowWireReason.InvalidPhase,
+                $"Host pre-relay rejected invalid/locked/proceed/mutated OptionIndexChosenMessage index={optionIndex} for owner {senderId}.");
+            return false;
+        }
+
+        return true;
     }
 
     internal void FaultActiveScopeForService(INetGameService netService, NeowWireReason reason, string detail)
@@ -300,7 +394,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
 
         if (!NeowMultiplayerCompatibility.ValidateRunSetupRoster(lobby, state, out string reason))
         {
-            Log.Error($"[NeowRerollMod] lobby-incompatible: SetUpNewMultiplayer rejected standard candidate ({reason}); failing closed.");
+            Log.Error($"[NeowRerollMod] lobby-incompatible: SetUpNewMultiplayer rejected standard candidate ({reason}); aborting run startup.");
             try
             {
                 if (lobby.NetService.IsConnected)
@@ -310,7 +404,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             {
                 Log.Error($"[NeowRerollMod] Disconnect on setup-incompatible failed: {ex.Message}");
             }
-            return;
+            throw new InvalidOperationException($"[NeowRerollMod] Aborting incompatible multiplayer run setup: {reason}");
         }
 
         FrozenMultiplayerConfig cfg = NeowMultiplayerCompatibility.Config;
@@ -328,10 +422,10 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             int slot = state.GetPlayerSlotIndex(player);
             if (slot < 0 || !seenSlots.Add(slot) || !seenIds.Add(player.NetId))
             {
-                Log.Error($"[NeowRerollMod] lobby-incompatible: invalid slot/netId in RunState (slot={slot}, netId={player.NetId}); failing closed.");
+                Log.Error($"[NeowRerollMod] lobby-incompatible: invalid slot/netId in RunState (slot={slot}, netId={player.NetId}); aborting run startup.");
                 if (lobby.NetService.IsConnected)
                     lobby.NetService.Disconnect(NetError.InternalError);
-                return;
+                throw new InvalidOperationException($"[NeowRerollMod] Aborting multiplayer run setup due to invalid slot/netId (slot={slot}, netId={player.NetId}).");
             }
             roster.Add(new RosterMember(slot, player.NetId));
         }
@@ -347,10 +441,10 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         }
         catch (Exception ex)
         {
-            Log.Error($"[NeowRerollMod] lobby-incompatible: failed to resolve HostNetId ({ex.Message}); failing closed.");
+            Log.Error($"[NeowRerollMod] lobby-incompatible: failed to resolve HostNetId ({ex.Message}); aborting run startup.");
             if (lobby.NetService.IsConnected)
                 lobby.NetService.Disconnect(NetError.InternalError);
-            return;
+            throw new InvalidOperationException($"[NeowRerollMod] Aborting multiplayer run setup: failed to resolve HostNetId ({ex.Message}).", ex);
         }
 
         _pendingIntent = new FreshMultiplayerIntent(state, lobby.NetService, hostNetId, isHost, roster);
@@ -358,15 +452,57 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
                  $"players={roster.Count}, hostNetId={hostNetId}");
     }
 
-    internal void OnSetUpNewMultiplayerFinalizer(Exception? exception)
+    internal Exception? OnSetUpNewMultiplayerFinalizer(RunManager? runManager, Exception? exception)
     {
         FreshMultiplayerIntent? intent = _pendingIntent;
         _pendingIntent = null;
-        if (exception is not null && intent?.CreatedScope is not null)
+
+        if (exception is not null)
         {
-            Log.Error($"[NeowRerollMod] SetUpNewMultiplayer failed ({exception.Message}); tearing down scope.");
-            TeardownScope(intent.CreatedScope, "setup-exception");
+            if (intent?.CreatedScope is not null)
+            {
+                Log.Error($"[NeowRerollMod] SetUpNewMultiplayer failed ({exception.Message}); tearing down scope.");
+                TeardownScope(intent.CreatedScope, "setup-exception");
+            }
+            return exception;
         }
+
+        if (intent is not null && (intent.RegistrationFailure is not null || intent.CreatedScope is null))
+        {
+            string failMsg = intent.RegistrationFailure?.Message ?? "EventSynchronizer scope was not created during SetUpNewMultiplayer";
+            Log.Error($"[NeowRerollMod] SetUpNewMultiplayer aborting because MP scope registration failed: {failMsg}");
+
+            if (intent.CreatedScope is not null)
+                TeardownScope(intent.CreatedScope, "setup-scope-registration-failed");
+
+            try
+            {
+                if (intent.NetService.IsConnected)
+                    intent.NetService.Disconnect(NetError.InternalError);
+            }
+            catch (Exception discEx)
+            {
+                Log.Warn($"[NeowRerollMod] Disconnect during scope-registration abort failed: {discEx.Message}");
+            }
+
+            if (runManager is not null)
+            {
+                try
+                {
+                    runManager.CleanUp(graceful: false);
+                }
+                catch (Exception cleanEx)
+                {
+                    Log.Warn($"[NeowRerollMod] RunManager.CleanUp during scope-registration abort threw: {cleanEx.Message}");
+                }
+            }
+
+            return new InvalidOperationException(
+                $"[NeowRerollMod] Aborting multiplayer run startup because scope registration failed: {failMsg}",
+                intent.RegistrationFailure);
+        }
+
+        return null;
     }
 
     internal void OnEventSynchronizerCreated(
@@ -459,7 +595,8 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             {
                 try { buffer.UnregisterMessageHandler(scope.MessageHandler); } catch { }
             }
-            Log.Error($"[NeowRerollMod] scope-register failed; rolled back partial handlers: {ex}");
+            Log.Error($"[NeowRerollMod] scope-register failed; rolled back partial handlers and marked setup for abort: {ex}");
+            intent.RegistrationFailure = ex;
             if (netService.IsConnected)
             {
                 try { netService.Disconnect(NetError.InternalError); } catch { }
@@ -496,6 +633,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
 
         long deadline = Stopwatch.GetTimestamp() +
             (long)Math.Ceiling(NeowMultiplayerCompatibility.Config.HandshakeTimeoutMs * (Stopwatch.Frequency / 1000.0));
+        scope.IsOpeningNeowControlledActive = true;
         scope.Staging = new VisitStaging(scope.FrozenRoster.Count, deadline);
         Log.Info($"[NeowRerollMod] visit-staging: role={(scope.IsHost ? "Host" : "Client")}, players={scope.FrozenRoster.Count}");
     }
@@ -523,7 +661,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
 
         if (scope.Coordinator is { } active && active.FrozenLocation != location)
         {
-            scope.TombstoneLocations.Add(active.FrozenLocation);
+            RecordLocationTombstone(scope, active.FrozenLocation, active.SnapshotChoicesForTombstone());
             if (active.VisitState != NeowVisitState.Closed)
             {
                 if (active.HasInFlightTransaction())
@@ -536,13 +674,31 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
                     active.CloseCleanly();
                 }
             }
+            ReleaseVisitModelsAndResources(scope);
+            scope.Coordinator = null;
             return;
         }
 
-        if (scope.Staging is not null && !scope.IsRunFaulted)
+        if (scope.Staging is { } staging)
         {
-            TryCaptureFrozenLocation(scope, location);
-            TryConvergeVisitReady(scope);
+            if (staging.HasFrozenLocation && staging.FrozenLocation!.Value != location)
+            {
+                RecordLocationTombstone(scope, staging.FrozenLocation.Value, null);
+                if (!scope.IsRunFaulted)
+                {
+                    FaultScopeInternal(scope, NeowWireReason.InvalidPhase,
+                        $"Location transitioned from {staging.FrozenLocation.Value} to {location} while opening Neow staging had not converged.",
+                        NetError.StateDivergence);
+                }
+                ReleaseVisitModelsAndResources(scope);
+                return;
+            }
+
+            if (!scope.IsRunFaulted)
+            {
+                TryCaptureFrozenLocation(scope, location);
+                TryConvergeVisitReady(scope);
+            }
         }
     }
 
@@ -553,26 +709,32 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
 
         scope.HasConsumedOpeningNeowOpportunity = true;
 
-        if (scope.Staging is not null)
+        if (scope.Staging is { } staging)
         {
-            if (scope.Staging.FrozenLocation is { } stagedLoc)
-                scope.TombstoneLocations.Add(stagedLoc);
-            scope.Staging = null;
+            if (staging.HasFrozenLocation)
+            {
+                RecordLocationTombstone(scope, staging.FrozenLocation!.Value, null);
+                if (!scope.IsRunFaulted)
+                {
+                    // P1-04: Frozen location exited before staging converged -> fail closed per Phase 1 fault rules.
+                    FaultScopeInternal(scope, NeowWireReason.InvalidPhase,
+                        $"Room exited at frozen location {staging.FrozenLocation.Value} while opening Neow staging was still incomplete.",
+                        NetError.StateDivergence);
+                }
+            }
         }
 
         if (scope.Coordinator is { } coord)
         {
-            scope.TombstoneLocations.Add(coord.FrozenLocation);
+            RecordLocationTombstone(scope, coord.FrozenLocation, coord.SnapshotChoicesForTombstone());
             if (coord.VisitState != NeowVisitState.Closed)
             {
                 coord.CloseCleanly();
             }
-            if (!scope.IsRunFaulted)
-            {
-                scope.Coordinator = null;
-                scope.SessionsByOwner.Clear();
-            }
+            scope.Coordinator = null;
         }
+
+        ReleaseVisitModelsAndResources(scope);
     }
 
     internal void OnEventSynchronizerDisposing(EventSynchronizer sync)
@@ -736,6 +898,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
                 strictMultiplayer: true);
             staging.SessionsByOwner[ownerNetId] = session;
             _modelBindings.AddOrUpdate(model, new ModelBinding(scope, ownerNetId));
+            scope.BoundModels.Add(model);
+            if (ownerNetId == scope.LocalPlayerId)
+                scope.TrackedLocalNeow = model;
 
             Log.Info($"[NeowRerollMod] mp-model-bound: role={(scope.IsHost ? "Host" : "Client")}, owner={ownerNetId}, " +
                      $"slot={expectedSlot}, count={staging.SessionsByOwner.Count}/{scope.FrozenRoster.Count}, " +
@@ -906,7 +1071,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             return true;
         }
 
-        if (!session.HasExactOptionReference(index, option))
+        if (!session.HasExactOptionReference(index, option) || !session.VerifyLivePageIntegrity())
         {
             Log.Info($"[NeowRerollMod] stale-choice-rejected: mp index={index}");
             return false;
@@ -966,18 +1131,26 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             return true;
 
         bool belongsToActiveVisit =
+            (scope.IsOpeningNeowControlledActive &&
+             (scope.TrackedLocalNeow is null || ReferenceEquals(scope.TrackedLocalNeow, localNeow))) ||
             (scope.Staging is not null && scope.Staging.SessionsByOwner.TryGetValue(scope.LocalPlayerId, out var stSess) && ReferenceEquals(stSess.Model, localNeow)) ||
-            (scope.SessionsByOwner.TryGetValue(scope.LocalPlayerId, out var actSess) && ReferenceEquals(actSess.Model, localNeow)) ||
-            (scope.Staging is not null && !localNeow.IsFinished && scope.RunState.CurrentActIndex == 0);
+            (scope.SessionsByOwner.TryGetValue(scope.LocalPlayerId, out var actSess) && ReferenceEquals(actSess.Model, localNeow));
 
         if (!belongsToActiveVisit)
             return true;
 
         isControlledChoice = true;
 
-        if (scope.IsRunFaulted || scope.Coordinator is null)
+        // P1-03: Block faulted controlled Neow first (even if Staging was cleared on staging-only Fault).
+        if (scope.IsRunFaulted)
         {
-            Log.Info($"[NeowRerollMod] choice-gate: ChooseLocalOption({index}) blocked (faulted={scope.IsRunFaulted}, visitReady={scope.Coordinator is not null}).");
+            Log.Info($"[NeowRerollMod] choice-gate: ChooseLocalOption({index}) blocked on faulted controlled Neow.");
+            return false;
+        }
+
+        if (scope.Coordinator is null)
+        {
+            Log.Info($"[NeowRerollMod] choice-gate: ChooseLocalOption({index}) blocked while visit not ready.");
             return false;
         }
 
@@ -985,8 +1158,14 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         if (scope.ActiveLocalClickTicket is { } ticket)
         {
             ulong currentGen = scope.Coordinator.GetOwnerGeneration(scope.LocalPlayerId);
+            bool optionRefMatches =
+                index >= 0 &&
+                index < localNeow.CurrentOptions.Count &&
+                ReferenceEquals(ticket.Option, localNeow.CurrentOptions[index]);
+
             if (ReferenceEquals(ticket.Synchronizer, sync) &&
                 ReferenceEquals(ticket.Model, localNeow) &&
+                optionRefMatches &&
                 ticket.Index == index &&
                 ticket.Generation == currentGen &&
                 !ticket.Consumed)
@@ -996,12 +1175,12 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             }
 
             FaultScopeInternal(scope, NeowWireReason.InvalidPhase,
-                $"Click ticket mismatch in ChooseLocalOption({index}): ticketIndex={ticket.Index}, ticketGen={ticket.Generation}, curGen={currentGen}.",
+                $"Click ticket mismatch in ChooseLocalOption({index}): ticketIndex={ticket.Index}, ticketGen={ticket.Generation}, curGen={currentGen}, optionRefMatches={optionRefMatches}.",
                 NetError.StateDivergence);
             return false;
         }
 
-        // Direct native ChooseLocalOption call without UI ticket: still enforce reflow, bounds, and protocol gate.
+        // Direct native ChooseLocalOption call without UI ticket: still enforce reflow, bounds, live page integrity, and protocol gate.
         if (NEventRoom.Instance?.Layout is NAncientEventLayout layout &&
             ReferenceEquals(NeowNative.GetNeow(layout), localNeow) &&
             NeowMeasuredReflow.IsPending(layout))
@@ -1020,6 +1199,15 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         if (opt is null || opt.IsLocked || opt.IsProceed)
             return true;
 
+        if (!scope.SessionsByOwner.TryGetValue(scope.LocalPlayerId, out var localSession) ||
+            !localSession.VerifyLivePageIntegrity())
+        {
+            FaultScopeInternal(scope, NeowWireReason.BaselineMismatch,
+                $"Direct ChooseLocalOption({index}) detected live page digest or _generatedOptions mismatch.",
+                NetError.StateDivergence);
+            return false;
+        }
+
         if (!scope.Coordinator.TryBeginLocalChoice(scope.LocalPlayerId, index, out _))
             return false;
 
@@ -1032,6 +1220,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         return true;
     }
 
+    // Diagnostic boundary (P1-03): Captures synchronous exceptions thrown by ChooseLocalOption / ChooseOptionForEvent.
+    // Asynchronous reward tasks inside EventOption.Chosen() remain owned by native TaskHelper.RunSafely and
+    // EventSynchronizer.AwaitPendingOptionTasks, and post-choice state parity is verified by native EventRoom.Exit checksums.
     internal void OnChooseLocalOptionFinalizer(EventSynchronizer sync, bool isControlledChoice, Exception? nativeException)
     {
         if (!isControlledChoice || nativeException is null) return;
@@ -1056,9 +1247,28 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         if (!IsOnMainThread() || !_scopesBySync.TryGetValue(sync, out var scope) || scope.IsDisposed)
             return true;
 
-        // Block late packets targeting a closed controlled Neow location.
-        if (scope.TombstoneLocations.Contains(message.location))
+        int optionIndex = (int)message.optionIndex;
+
+        // Classify late packets targeting a closed controlled Neow location using pure value-type tombstones:
+        // identical index redelivery is discarded idempotently; conflicting index faults the run.
+        if (scope.TombstonesByLocation.TryGetValue(message.location, out var tombstoneChoices))
         {
+            if (tombstoneChoices.TryGetValue(senderId, out var rec))
+            {
+                if (rec.ChosenOptionIndex == optionIndex)
+                {
+                    Log.Info($"[NeowRerollMod] native-choice: discarded duplicate OptionIndexChosenMessage on tombstoned location {message.location} from {senderId} (index={optionIndex}).");
+                    return false;
+                }
+                if (rec.ChosenOptionIndex.HasValue)
+                {
+                    FaultScopeInternal(scope, NeowWireReason.InvalidPhase,
+                        $"Conflicting OptionIndexChosenMessage index={optionIndex} on closed Neow location {message.location} from {senderId} (recorded={rec.ChosenOptionIndex}).",
+                        NetError.StateDivergence);
+                    return false;
+                }
+            }
+
             Log.Warn($"[NeowRerollMod] native-choice: blocked late OptionIndexChosenMessage for closed Neow location {message.location} from {senderId}.");
             return false;
         }
@@ -1107,7 +1317,14 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             return false;
         }
 
-        int optionIndex = (int)message.optionIndex;
+        // P1-01: Classify already-submitted / finished choices BEFORE checking CurrentOptions.Count,
+        // because native AncientEventModel.Done -> SetEventFinished clears CurrentOptions to empty.
+        if (coord.TryClassifyCompletedRemoteChoice(senderId, optionIndex, out InboundChoiceDisposition completedDisp))
+        {
+            isControlledChoice = false;
+            return false;
+        }
+
         if (optionIndex < 0 || optionIndex >= targetNeow.CurrentOptions.Count)
         {
             coord.TriggerExternalFault(NeowWireReason.InvalidPhase,
@@ -1123,6 +1340,14 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             return false;
         }
 
+        // P2-02: Re-verify live TextKey/Relic.Id.Entry digest and _generatedOptions reference match at choice boundary.
+        if (!session.VerifyLivePageIntegrity())
+        {
+            coord.TriggerExternalFault(NeowWireReason.BaselineMismatch,
+                $"Inbound OptionIndexChosenMessage for player {senderId} failed live page integrity / _generatedOptions check.");
+            return false;
+        }
+
         InboundChoiceDisposition disposition = coord.HandleInboundRemoteOptionChoice(senderId, optionIndex);
         if (disposition == InboundChoiceDisposition.AllowNative)
             return true;
@@ -1131,6 +1356,8 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         return false;
     }
 
+    // Diagnostic boundary (P1-03): Captures synchronous dispatch exceptions in HandleEventOptionChosenMessage.
+    // Asynchronous EventOption.Chosen() tasks remain owned by native EventSynchronizer.AwaitPendingOptionTasks.
     internal void OnHandleEventOptionChosenFinalizer(EventSynchronizer sync, bool isControlledChoice, Exception? nativeException)
     {
         if (!isControlledChoice || nativeException is null) return;
@@ -1154,7 +1381,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             return;
         }
 
-        if (scope.TombstoneLocations.Contains(message.TargetLocation))
+        if (scope.TombstonesByLocation.ContainsKey(message.TargetLocation))
         {
             Log.Info($"[NeowRerollMod] tombstone-packet-discarded: kind={message.Kind}, sender={senderId}, loc={message.TargetLocation}");
             return;
@@ -1316,7 +1543,15 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
     private void FaultScopeInternal(MultiplayerRunScope scope, NeowWireReason reason, string detail, NetError netError)
     {
         scope.IsRunFaulted = true;
-        scope.Staging = null;
+        if (scope.Staging is { } staging)
+        {
+            foreach (RerollSession stSession in staging.SessionsByOwner.Values)
+            {
+                stSession.ForceFault();
+            }
+            staging.EarlyQueue.Clear();
+            scope.Staging = null;
+        }
         if (scope.Coordinator is { } coord)
         {
             coord.TriggerExternalFault(reason, detail);
@@ -1333,13 +1568,54 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         }
     }
 
+    private void RecordLocationTombstone(
+        MultiplayerRunScope scope,
+        RunLocation location,
+        Dictionary<ulong, (int? ChosenOptionIndex, ulong? ChosenGeneration)>? choices)
+    {
+        if (scope.TombstonesByLocation.ContainsKey(location) && choices is null)
+            return;
+        scope.TombstonesByLocation[location] = choices ?? new Dictionary<ulong, (int?, ulong?)>();
+    }
+
+    // Idempotent model/visit resource cleanup: explicitly removes every bound Neow model from _modelBindings,
+    // clears active/staging sessions, early queues, and click tickets, leaving only value-type tombstones.
+    private void ReleaseVisitModelsAndResources(MultiplayerRunScope scope)
+    {
+        scope.IsOpeningNeowControlledActive = false;
+        scope.TrackedLocalNeow = null;
+        scope.ActiveLocalClickTicket = null;
+
+        if (scope.Staging is { } staging)
+        {
+            foreach (RerollSession stSession in staging.SessionsByOwner.Values)
+            {
+                _modelBindings.Remove(stSession.Model);
+            }
+            staging.SessionsByOwner.Clear();
+            staging.EarlyQueue.Clear();
+            scope.Staging = null;
+        }
+
+        foreach (RerollSession session in scope.SessionsByOwner.Values)
+        {
+            _modelBindings.Remove(session.Model);
+        }
+        scope.SessionsByOwner.Clear();
+
+        foreach (Neow boundModel in scope.BoundModels)
+        {
+            _modelBindings.Remove(boundModel);
+        }
+        scope.BoundModels.Clear();
+    }
+
     private void TeardownScope(MultiplayerRunScope scope, string reason)
     {
         if (scope.IsDisposed) return;
+        // Invalidate first so concurrent/re-entrant callbacks see disposed state immediately.
         scope.IsDisposed = true;
         scope.PendingTeardown = false;
-        scope.ActiveLocalClickTicket = null;
-        scope.Staging = null;
 
         if (_scopesBySync.TryGetValue(scope.EventSynchronizer, out var curSync) && ReferenceEquals(curSync, scope))
             _scopesBySync.Remove(scope.EventSynchronizer);
@@ -1349,6 +1625,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             _scopesByNet.Remove(scope.NetService);
         if (_scopesByRunState.TryGetValue(scope.RunState, out var curRun) && ReferenceEquals(curRun, scope))
             _scopesByRunState.Remove(scope.RunState);
+
+        ReleaseVisitModelsAndResources(scope);
+        while (scope.DeferredThreadFaults.TryDequeue(out _)) { }
 
         if (scope.MessageHandler is not null)
         {
@@ -1372,8 +1651,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         }
 
         scope.Coordinator = null;
-        scope.SessionsByOwner.Clear();
-        scope.TombstoneLocations.Clear();
+        scope.TombstonesByLocation.Clear();
 
         _unregisteredScopeCount++;
         Log.Info($"[NeowRerollMod] scope-dispose: role={(scope.IsHost ? "Host" : "Client")}, reason={reason}, " +
@@ -1389,12 +1667,21 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
 
         if (_modelBindings.TryGetValue(model, out var binding))
         {
-            scope = binding.Scope;
-            ownerNetId = binding.OwnerNetId;
-            return true;
+            if (binding.Scope.IsDisposed)
+            {
+                _modelBindings.Remove(model);
+            }
+            else
+            {
+                scope = binding.Scope;
+                ownerNetId = binding.OwnerNetId;
+                return true;
+            }
         }
 
-        if (model.Owner is { RunState: { } rs } owner && _scopesByRunState.TryGetValue(rs, out var byRun))
+        if (model.Owner is { RunState: { } rs } owner &&
+            _scopesByRunState.TryGetValue(rs, out var byRun) &&
+            !byRun.IsDisposed)
         {
             scope = byRun;
             ownerNetId = owner.NetId;

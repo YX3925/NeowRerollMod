@@ -120,6 +120,7 @@ internal sealed class NeowVisitCoordinator
     private readonly IReadOnlyList<RosterMember> _roster;
     private readonly Dictionary<ulong, OwnerState> _owners = new();
     private readonly HashSet<ulong> _visitAcks = new();
+    private readonly List<(NeowRerollProtocolMessageV1 Message, long ReceivedTimestamp)> _pendingPreparesWhileAwaitReady = new();
     private readonly byte[] _visitBaselineDigest;
     private readonly INeowProtocolEffects _effects;
 
@@ -224,6 +225,99 @@ internal sealed class NeowVisitCoordinator
 
     public NeowOwnerTxPhase GetOwnerPhase(ulong ownerNetId) =>
         _owners.TryGetValue(ownerNetId, out var owner) ? owner.Phase : NeowOwnerTxPhase.Faulted;
+
+    public int PendingAwaitReadyPrepareCount => _pendingPreparesWhileAwaitReady.Count;
+
+    // Pure value-type choice snapshot retained in tombstones after room exit (no model/coordinator references).
+    public Dictionary<ulong, (int? ChosenOptionIndex, ulong? ChosenGeneration)> SnapshotChoicesForTombstone()
+    {
+        var snapshot = new Dictionary<ulong, (int?, ulong?)>(_owners.Count);
+        foreach (var kvp in _owners)
+        {
+            snapshot[kvp.Key] = (kvp.Value.ChosenOptionIndex, kvp.Value.ChosenGeneration);
+        }
+        return snapshot;
+    }
+
+    // Classify already-submitted or finished choices BEFORE checking CurrentOptions.Count (which becomes 0 on Finish).
+    public bool TryClassifyCompletedRemoteChoice(ulong senderId, int index, out InboundChoiceDisposition disposition)
+    {
+        disposition = default;
+        if (VisitState == NeowVisitState.Closed)
+        {
+            disposition = InboundChoiceDisposition.DiscardDuplicate;
+            return true;
+        }
+        if (VisitState == NeowVisitState.Faulted)
+        {
+            disposition = InboundChoiceDisposition.FaultBlocked;
+            return true;
+        }
+        if (!_owners.TryGetValue(senderId, out var owner))
+            return false;
+
+        if (owner.Phase is NeowOwnerTxPhase.ChoiceSubmitted or NeowOwnerTxPhase.Finished)
+        {
+            if (owner.ChosenOptionIndex == index && owner.ChosenGeneration == owner.CurrentGeneration)
+            {
+                Log.Info($"[NeowRerollMod] native-choice: role={RoleLabel}, owner={senderId}, slot={owner.SlotIndex}, " +
+                         $"gen={owner.CurrentGeneration}, phase={owner.Phase}, index={index}, action=discard-duplicate");
+                disposition = InboundChoiceDisposition.DiscardDuplicate;
+                return true;
+            }
+
+            TriggerFault(NeowWireReason.InvalidPhase,
+                $"Conflicting remote option index {index} for owner {senderId} in phase={owner.Phase} (already chose {owner.ChosenOptionIndex} at gen {owner.ChosenGeneration}).",
+                owner, null);
+            disposition = InboundChoiceDisposition.FaultBlocked;
+            return true;
+        }
+
+        return false;
+    }
+
+    // Read-only Host pre-relay check invoked BEFORE NetHostGameService.BroadcastMessage forwards OptionIndexChosenMessage.
+    // Does not lock the owner choice (EventSynchronizer.HandleEventOptionChosenMessage Prefix locks it after relay),
+    // but immediately blocks/faults duplicate, conflicting, or illegal-phase choices so other peers never receive them.
+    public InboundChoiceDisposition PreCheckHostInboundOptionChoice(ulong senderId, int index)
+    {
+        if (VisitState == NeowVisitState.Closed)
+            return InboundChoiceDisposition.DiscardDuplicate;
+
+        if (VisitState == NeowVisitState.Faulted)
+            return InboundChoiceDisposition.FaultBlocked;
+
+        if (senderId == _localNetId)
+        {
+            TriggerFault(NeowWireReason.InvalidPhase, $"Host pre-relay rejected self-echo OptionIndexChosenMessage from {senderId}.", null, null);
+            return InboundChoiceDisposition.FaultBlocked;
+        }
+
+        if (!_owners.TryGetValue(senderId, out var owner))
+        {
+            TriggerFault(NeowWireReason.InvalidPhase, $"Host pre-relay rejected OptionIndexChosenMessage from non-roster sender {senderId}.", null, null);
+            return InboundChoiceDisposition.FaultBlocked;
+        }
+
+        if (TryClassifyCompletedRemoteChoice(senderId, index, out var completedDisp))
+            return completedDisp;
+
+        bool allowed =
+            (VisitState == NeowVisitState.Active && owner.Phase == NeowOwnerTxPhase.Idle) ||
+            (VisitState == NeowVisitState.Active && owner.Phase == NeowOwnerTxPhase.AppliedAwaitResume &&
+             owner.ActiveTx is { HasLocalCommitted: true }) ||
+            (VisitState == NeowVisitState.VerifiedAwaitReady && owner.Phase == NeowOwnerTxPhase.Idle && owner.CurrentGeneration == 0UL);
+
+        if (!allowed)
+        {
+            TriggerFault(NeowWireReason.InvalidPhase,
+                $"Host pre-relay rejected OptionIndexChosenMessage from owner {senderId} (index={index}) in visit={VisitState}, ownerPhase={owner.Phase}, gen={owner.CurrentGeneration}.",
+                owner, owner.ActiveTx);
+            return InboundChoiceDisposition.FaultBlocked;
+        }
+
+        return InboundChoiceDisposition.AllowNative;
+    }
 
     public RerollBlockReason GetLocalRequestBlockReason(ulong ownerNetId)
     {
@@ -618,6 +712,7 @@ internal sealed class NeowVisitCoordinator
         }
 
         VisitState = NeowVisitState.Closed;
+        _pendingPreparesWhileAwaitReady.Clear();
         foreach (OwnerState owner in _owners.Values)
         {
             owner.ActiveTx = null;
@@ -770,8 +865,20 @@ internal sealed class NeowVisitCoordinator
 
         VisitState = NeowVisitState.Active;
         Log.Info($"[NeowRerollMod] visit-ready: role={RoleLabel}, epoch={_epoch:X16}, loc={_frozenLocation}, " +
-                 $"digest={Convert.ToHexString(_visitBaselineDigest)}");
+                 $"digest={Convert.ToHexString(_visitBaselineDigest)}, bufferedPrepares={_pendingPreparesWhileAwaitReady.Count}");
         _effects.NotifyAvailabilityChanged(_localNetId);
+
+        if (_pendingPreparesWhileAwaitReady.Count > 0)
+        {
+            var buffered = _pendingPreparesWhileAwaitReady.ToArray();
+            _pendingPreparesWhileAwaitReady.Clear();
+            foreach (var (earlyPrepare, receivedTs) in buffered)
+            {
+                if (VisitState != NeowVisitState.Active)
+                    break;
+                HandleClientPrepare(earlyPrepare, receivedTs);
+            }
+        }
     }
 
     private void HandleHostRequestMessage(NeowRerollProtocolMessageV1 msg, ulong senderId, long nowTimestamp)
@@ -938,6 +1045,51 @@ internal sealed class NeowVisitCoordinator
         if (msg.Epoch != _epoch)
         {
             Log.Warn($"[NeowRerollMod] stale-epoch-ignored: kind=Prepare, msgEpoch={msg.Epoch:X16}, activeEpoch={_epoch:X16}");
+            return;
+        }
+
+        if (VisitState == NeowVisitState.VerifiedAwaitReady)
+        {
+            // P1-02: Host may have transitioned to Active and dispatched a gen-0 Prepare slightly before
+            // VisitReady was processed on this client. Buffer bounded legitimate Prepares (at most 1 per owner)
+            // and drain them immediately once VisitReady arrives.
+            if (!_owners.ContainsKey(msg.OwnerNetId) || msg.RequestId == 0UL || msg.HostTxnId == 0UL || msg.BaseGeneration != 0UL)
+            {
+                TriggerFault(NeowWireReason.InvalidPhase,
+                    $"Invalid early Prepare in VerifiedAwaitReady: {msg}.", null, null);
+                return;
+            }
+
+            foreach (var (existing, _) in _pendingPreparesWhileAwaitReady)
+            {
+                if (existing.OwnerNetId == msg.OwnerNetId)
+                {
+                    if (existing.RequestId == msg.RequestId &&
+                        existing.HostTxnId == msg.HostTxnId &&
+                        existing.BaseGeneration == msg.BaseGeneration &&
+                        existing.RngSeed == msg.RngSeed &&
+                        RerollDeterminism.DigestsEqual(existing.Digest, msg.Digest))
+                    {
+                        return; // Idempotent duplicate early Prepare
+                    }
+
+                    TriggerFault(NeowWireReason.InvalidPhase,
+                        $"Conflicting early Prepare for owner {msg.OwnerNetId} while VerifiedAwaitReady (existingTxn={existing.HostTxnId}, newTxn={msg.HostTxnId}).",
+                        null, null);
+                    return;
+                }
+            }
+
+            if (_pendingPreparesWhileAwaitReady.Count >= _roster.Count)
+            {
+                TriggerFault(NeowWireReason.InvalidPhase,
+                    $"Early Prepare buffer overflow while VerifiedAwaitReady (max={_roster.Count}).", null, null);
+                return;
+            }
+
+            _pendingPreparesWhileAwaitReady.Add((msg, nowTimestamp));
+            Log.Info($"[NeowRerollMod] prepare-buffered-await-ready: role={RoleLabel}, owner={msg.OwnerNetId}, " +
+                     $"req={msg.RequestId}, txn={msg.HostTxnId}, baseGen={msg.BaseGeneration}, buffered={_pendingPreparesWhileAwaitReady.Count}/{_roster.Count}");
             return;
         }
 
@@ -1134,13 +1286,80 @@ internal sealed class NeowVisitCoordinator
             return;
         }
 
-        if (VisitState != NeowVisitState.Active || !_owners.TryGetValue(msg.OwnerNetId, out var owner))
+        if (VisitState != NeowVisitState.Active || !_owners.TryGetValue(msg.OwnerNetId, out var owner) ||
+            msg.RequestId == 0UL || msg.HostTxnId == 0UL)
         {
             TriggerFault(NeowWireReason.InvalidPhase, $"Unexpected DigestAck from {senderId}: {msg}.", null, null);
             return;
         }
 
-        if (owner.LastCompletedTx is { } done && done.HostTxnId == msg.HostTxnId)
+        // 1. Match active transaction first by HostTxnId or BaseGeneration (so post-commit late DigestAck
+        //    with corrupted digest is never misclassified as stale).
+        if (owner.ActiveTx is { } activeTx &&
+            (activeTx.HostTxnId == msg.HostTxnId || activeTx.BaseGeneration == msg.BaseGeneration))
+        {
+            if (activeTx.HostTxnId != msg.HostTxnId ||
+                activeTx.RequestId != msg.RequestId ||
+                activeTx.BaseGeneration != msg.BaseGeneration)
+            {
+                TriggerFault(NeowWireReason.InvalidPhase, $"DigestAck tuple mismatch from {senderId}: {msg}.", owner, activeTx);
+                return;
+            }
+
+            if (msg.RngSeed != activeTx.RngSeed || activeTx.CandidateDigest is null ||
+                !RerollDeterminism.DigestsEqual(msg.Digest, activeTx.CandidateDigest))
+            {
+                TriggerFault(NeowWireReason.CandidateMismatch,
+                    $"DigestAck candidate mismatch from peer {senderId} for owner {owner.OwnerNetId}: peer={Convert.ToHexString(msg.Digest)}, host={Convert.ToHexString(activeTx.CandidateDigest ?? Array.Empty<byte>())}.",
+                    owner, activeTx, activeTx.CandidateDigest);
+                return;
+            }
+
+            if (owner.Phase is NeowOwnerTxPhase.CommitIssued or NeowOwnerTxPhase.AppliedAwaitResume)
+                return; // Idempotent duplicate DigestAck after commit already issued
+
+            if (owner.Phase != NeowOwnerTxPhase.Prepared)
+            {
+                TriggerFault(NeowWireReason.InvalidPhase, $"DigestAck arrived in owner phase {owner.Phase}.", owner, activeTx);
+                return;
+            }
+
+            activeTx.DigestAcks.Add(senderId);
+            LogTxEvent("digest-ack", owner, activeTx, senderId, FormatWaitingPeers(activeTx.DigestAcks));
+
+            if (activeTx.DigestAcks.Count == _roster.Count)
+            {
+                // Irreversible commit barrier: Host sets CommitIssued, publishes locally, then distributes Commit.
+                owner.Phase = NeowOwnerTxPhase.CommitIssued;
+                LogTxEvent("commit-issued", owner, activeTx, _localNetId, FormatWaitingPeers(activeTx.AppliedAcks));
+
+                try
+                {
+                    _effects.CommitOwner(owner.OwnerNetId, activeTx.NextGeneration, activeTx.CandidateDigest);
+                }
+                catch (Exception ex)
+                {
+                    TriggerFault(NeowWireReason.NativeFailure, $"Host CommitOwner failed for {owner.OwnerNetId}: {ex.Message}", owner, activeTx);
+                    return;
+                }
+
+                activeTx.HasLocalCommitted = true;
+                owner.CurrentGeneration = activeTx.NextGeneration;
+                owner.CurrentPageDigest = NeowRerollProtocolMessageV1.CloneDigest(activeTx.CandidateDigest);
+                activeTx.AppliedAcks.Add(_localNetId);
+                owner.Phase = NeowOwnerTxPhase.AppliedAwaitResume;
+
+                LogTxEvent("publish-ok", owner, activeTx, _localNetId, FormatWaitingPeers(activeTx.AppliedAcks));
+
+                var commitMsg = BuildTxMessage(NeowWireKind.Commit, owner.OwnerNetId, activeTx, activeTx.CandidateDigest);
+                BroadcastToRemotePeers(commitMsg);
+            }
+            return;
+        }
+
+        // 2. Match most recently completed transaction (conflicting tuple still faults).
+        if (owner.LastCompletedTx is { } done &&
+            (done.HostTxnId == msg.HostTxnId || done.BaseGeneration == msg.BaseGeneration))
         {
             if (MatchesCompletedTuple(done, msg))
                 return; // Idempotent late duplicate
@@ -1148,69 +1367,19 @@ internal sealed class NeowVisitCoordinator
             return;
         }
 
-        if (msg.BaseGeneration < owner.CurrentGeneration)
-            return; // Stale
-
-        if (msg.BaseGeneration > owner.CurrentGeneration)
+        // 3. Strictly older generation with strictly older HostTxnId -> safe stale discard.
+        ulong baseGenFloor = owner.ActiveTx?.BaseGeneration ?? owner.CurrentGeneration;
+        ulong txnUpperBound = owner.LastCompletedTx?.HostTxnId ?? owner.ActiveTx?.HostTxnId ?? _nextHostTxnId;
+        if (msg.BaseGeneration < baseGenFloor && msg.HostTxnId < txnUpperBound)
         {
-            TriggerFault(NeowWireReason.InvalidPhase, $"Future BaseGeneration in DigestAck from {senderId}.", owner, owner.ActiveTx);
+            Log.Info($"[NeowRerollMod] stale-digest-ack-discarded: owner={owner.OwnerNetId}, sender={senderId}, " +
+                     $"msgTxn={msg.HostTxnId}, msgBaseGen={msg.BaseGeneration}, floorGen={baseGenFloor}");
             return;
         }
 
-        ActiveTx? tx = owner.ActiveTx;
-        if (tx is null || tx.HostTxnId != msg.HostTxnId || tx.RequestId != msg.RequestId || tx.BaseGeneration != msg.BaseGeneration)
-        {
-            TriggerFault(NeowWireReason.InvalidPhase, $"DigestAck tuple mismatch from {senderId}: {msg}.", owner, tx);
-            return;
-        }
-
-        if (msg.RngSeed != tx.RngSeed || tx.CandidateDigest is null || !RerollDeterminism.DigestsEqual(msg.Digest, tx.CandidateDigest))
-        {
-            TriggerFault(NeowWireReason.CandidateMismatch,
-                $"DigestAck candidate mismatch from peer {senderId} for owner {owner.OwnerNetId}: peer={Convert.ToHexString(msg.Digest)}, host={Convert.ToHexString(tx.CandidateDigest ?? Array.Empty<byte>())}.",
-                owner, tx, tx.CandidateDigest);
-            return;
-        }
-
-        if (owner.Phase is NeowOwnerTxPhase.CommitIssued or NeowOwnerTxPhase.AppliedAwaitResume)
-            return; // Duplicate DigestAck after commit already issued
-
-        if (owner.Phase != NeowOwnerTxPhase.Prepared)
-        {
-            TriggerFault(NeowWireReason.InvalidPhase, $"DigestAck arrived in owner phase {owner.Phase}.", owner, tx);
-            return;
-        }
-
-        tx.DigestAcks.Add(senderId);
-        LogTxEvent("digest-ack", owner, tx, senderId, FormatWaitingPeers(tx.DigestAcks));
-
-        if (tx.DigestAcks.Count == _roster.Count)
-        {
-            // Irreversible commit barrier: Host sets CommitIssued, publishes locally, then distributes Commit.
-            owner.Phase = NeowOwnerTxPhase.CommitIssued;
-            LogTxEvent("commit-issued", owner, tx, _localNetId, FormatWaitingPeers(tx.AppliedAcks));
-
-            try
-            {
-                _effects.CommitOwner(owner.OwnerNetId, tx.NextGeneration, tx.CandidateDigest);
-            }
-            catch (Exception ex)
-            {
-                TriggerFault(NeowWireReason.NativeFailure, $"Host CommitOwner failed for {owner.OwnerNetId}: {ex.Message}", owner, tx);
-                return;
-            }
-
-            tx.HasLocalCommitted = true;
-            owner.CurrentGeneration = tx.NextGeneration;
-            owner.CurrentPageDigest = NeowRerollProtocolMessageV1.CloneDigest(tx.CandidateDigest);
-            tx.AppliedAcks.Add(_localNetId);
-            owner.Phase = NeowOwnerTxPhase.AppliedAwaitResume;
-
-            LogTxEvent("publish-ok", owner, tx, _localNetId, FormatWaitingPeers(tx.AppliedAcks));
-
-            var commitMsg = BuildTxMessage(NeowWireKind.Commit, owner.OwnerNetId, tx, tx.CandidateDigest);
-            BroadcastToRemotePeers(commitMsg);
-        }
+        // 4. Future or mismatched generation/txn -> hard fault.
+        TriggerFault(NeowWireReason.InvalidPhase,
+            $"Unexpected or future DigestAck from {senderId} for owner {owner.OwnerNetId}: {msg}.", owner, owner.ActiveTx);
     }
 
     private void HandleClientCommit(NeowRerollProtocolMessageV1 msg)
@@ -1307,70 +1476,91 @@ internal sealed class NeowVisitCoordinator
             return;
         }
 
-        if (VisitState != NeowVisitState.Active || !_owners.TryGetValue(msg.OwnerNetId, out var owner))
+        if (VisitState != NeowVisitState.Active || !_owners.TryGetValue(msg.OwnerNetId, out var owner) ||
+            msg.RequestId == 0UL || msg.HostTxnId == 0UL)
         {
             TriggerFault(NeowWireReason.InvalidPhase, $"Unexpected AppliedAck from {senderId}: {msg}.", null, null);
             return;
         }
 
-        if (owner.LastCompletedTx is { } done && done.HostTxnId == msg.HostTxnId)
+        // 1. Prioritize exact match against active transaction (by HostTxnId or BaseGeneration) so an AppliedAck
+        //    arriving after Host Commit (when owner.CurrentGeneration == tx.NextGeneration > tx.BaseGeneration)
+        //    is never misclassified as stale.
+        if (owner.ActiveTx is { } tx &&
+            (tx.HostTxnId == msg.HostTxnId || tx.BaseGeneration == msg.BaseGeneration))
+        {
+            if (!tx.HasLocalCommitted ||
+                tx.HostTxnId != msg.HostTxnId ||
+                tx.RequestId != msg.RequestId ||
+                tx.BaseGeneration != msg.BaseGeneration ||
+                tx.RngSeed != msg.RngSeed ||
+                tx.CandidateDigest is null ||
+                !RerollDeterminism.DigestsEqual(tx.CandidateDigest, msg.Digest))
+            {
+                TriggerFault(NeowWireReason.CandidateMismatch, $"AppliedAck tuple/digest mismatch from {senderId}: {msg}.", owner, tx);
+                return;
+            }
+
+            tx.AppliedAcks.Add(senderId);
+            LogTxEvent("applied-ack", owner, tx, senderId, FormatWaitingPeers(tx.AppliedAcks));
+
+            if (tx.AppliedAcks.Count == _roster.Count && !tx.AllApplied)
+            {
+                tx.AllApplied = true;
+                LogTxEvent("all-applied", owner, tx, _localNetId, string.Empty);
+
+                byte[] digestCopy = NeowRerollProtocolMessageV1.CloneDigest(tx.CandidateDigest);
+                var resumeMsg = BuildTxMessage(NeowWireKind.Resume, owner.OwnerNetId, tx, digestCopy);
+
+                owner.LastCompletedTx = new CompletedTx(
+                    tx.RequestId, tx.HostTxnId, tx.BaseGeneration,
+                    tx.NextGeneration, tx.RngSeed, digestCopy)
+                {
+                    ResumeObserved = true
+                };
+                owner.ActiveTx = null;
+
+                // Never regress ChoiceSubmitted or Finished back to Idle.
+                if (owner.Phase == NeowOwnerTxPhase.AppliedAwaitResume)
+                    owner.Phase = NeowOwnerTxPhase.Idle;
+
+                LogTxEvent("resume", owner, tx, _localNetId, string.Empty);
+                BroadcastToRemotePeers(resumeMsg);
+
+                if (owner.OwnerNetId == _localNetId)
+                    _effects.NotifyAvailabilityChanged(_localNetId);
+            }
+            return;
+        }
+
+        // 2. Match most recently completed transaction: identical tuple is idempotent duplicate, conflicting content faults.
+        if (owner.LastCompletedTx is { } done &&
+            (done.HostTxnId == msg.HostTxnId || done.BaseGeneration == msg.BaseGeneration))
         {
             if (MatchesCompletedTuple(done, msg))
-                return; // Idempotent duplicate
+            {
+                Log.Info($"[NeowRerollMod] duplicate-applied-ack-discarded: owner={owner.OwnerNetId}, sender={senderId}, txn={msg.HostTxnId}");
+                return;
+            }
+
             TriggerFault(NeowWireReason.CandidateMismatch, $"Conflicting AppliedAck from {senderId} for completed txn {msg.HostTxnId}.", owner, null);
             return;
         }
 
-        ActiveTx? tx = owner.ActiveTx;
-        if (tx is null)
+        // 3. Definitely older generation (e.g. gen-1 AppliedAck arriving after gen-2 completed and gen-3 is active):
+        //    both BaseGeneration and HostTxnId must be strictly older than the active/last-completed floor.
+        ulong baseGenFloor = owner.ActiveTx?.BaseGeneration ?? owner.CurrentGeneration;
+        ulong txnUpperBound = owner.LastCompletedTx?.HostTxnId ?? owner.ActiveTx?.HostTxnId ?? _nextHostTxnId;
+        if (msg.BaseGeneration < baseGenFloor && msg.HostTxnId < txnUpperBound)
         {
-            if (msg.BaseGeneration < owner.CurrentGeneration)
-                return;
-            TriggerFault(NeowWireReason.InvalidPhase, $"AppliedAck without active tx from {senderId}: {msg}.", owner, null);
+            Log.Info($"[NeowRerollMod] stale-applied-ack-discarded: owner={owner.OwnerNetId}, sender={senderId}, " +
+                     $"msgTxn={msg.HostTxnId}, msgBaseGen={msg.BaseGeneration}, floorGen={baseGenFloor}, upperTxn={txnUpperBound}");
             return;
         }
 
-        if (!tx.HasLocalCommitted ||
-            tx.HostTxnId != msg.HostTxnId ||
-            tx.RequestId != msg.RequestId ||
-            tx.BaseGeneration != msg.BaseGeneration ||
-            tx.RngSeed != msg.RngSeed ||
-            tx.CandidateDigest is null ||
-            !RerollDeterminism.DigestsEqual(tx.CandidateDigest, msg.Digest))
-        {
-            TriggerFault(NeowWireReason.CandidateMismatch, $"AppliedAck tuple/digest mismatch from {senderId}: {msg}.", owner, tx);
-            return;
-        }
-
-        tx.AppliedAcks.Add(senderId);
-        LogTxEvent("applied-ack", owner, tx, senderId, FormatWaitingPeers(tx.AppliedAcks));
-
-        if (tx.AppliedAcks.Count == _roster.Count && !tx.AllApplied)
-        {
-            tx.AllApplied = true;
-            LogTxEvent("all-applied", owner, tx, _localNetId, string.Empty);
-
-            byte[] digestCopy = NeowRerollProtocolMessageV1.CloneDigest(tx.CandidateDigest);
-            var resumeMsg = BuildTxMessage(NeowWireKind.Resume, owner.OwnerNetId, tx, digestCopy);
-
-            owner.LastCompletedTx = new CompletedTx(
-                tx.RequestId, tx.HostTxnId, tx.BaseGeneration,
-                tx.NextGeneration, tx.RngSeed, digestCopy)
-            {
-                ResumeObserved = true
-            };
-            owner.ActiveTx = null;
-
-            // Never regress ChoiceSubmitted or Finished back to Idle.
-            if (owner.Phase == NeowOwnerTxPhase.AppliedAwaitResume)
-                owner.Phase = NeowOwnerTxPhase.Idle;
-
-            LogTxEvent("resume", owner, tx, _localNetId, string.Empty);
-            BroadcastToRemotePeers(resumeMsg);
-
-            if (owner.OwnerNetId == _localNetId)
-                _effects.NotifyAvailabilityChanged(_localNetId);
-        }
+        // 4. Illegal future generation/txn or unknown tuple -> hard fault.
+        TriggerFault(NeowWireReason.InvalidPhase,
+            $"Unexpected or future AppliedAck from {senderId} for owner {owner.OwnerNetId}: {msg}.", owner, owner.ActiveTx);
     }
 
     private void HandleClientResume(NeowRerollProtocolMessageV1 msg)
@@ -1478,6 +1668,7 @@ internal sealed class NeowVisitCoordinator
         VisitState = NeowVisitState.Faulted;
         FaultReason = reason;
         FaultDetail = detail;
+        _pendingPreparesWhileAwaitReady.Clear();
 
         Log.Error($"[NeowRerollMod] fault: role={RoleLabel}, reason={reason}, epoch={_epoch:X16}, loc={_frozenLocation}, " +
                   $"owner={faultOwner?.OwnerNetId ?? 0UL}, req={faultTx?.RequestId ?? 0UL}, txn={faultTx?.HostTxnId ?? 0UL}, detail={detail}");

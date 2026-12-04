@@ -17,8 +17,13 @@ namespace NeowRerollDraft;
 internal static class NeowInputRouter
 {
     private enum ViewStage { Dialogue, Options, Refreshing, Reflowed, ChoiceSubmitted, Finished, Detached, Faulted }
+    private enum ReflowDiagnosticState { None, Pending, SettledWithinBounds, SettledFailedOrClipped, ExitedPendingWithoutCallback }
 
     private static readonly ConditionalWeakTable<NAncientEventLayout, Context> Contexts = new();
+    private static readonly System.Reflection.FieldInfo? HostContainerField =
+        AccessTools.DeclaredField(typeof(NAncientEventLayout), "_contentContainer");
+    private static readonly System.Reflection.FieldInfo? OptionsContainerField =
+        AccessTools.DeclaredField(typeof(NEventLayout), "_optionsContainer");
     private static readonly Func<NAncientEventLayout, bool> IsLastDialogueLine =
         (AccessTools.PropertyGetter(typeof(NAncientEventLayout), "IsDialogueOnLastLine")
          ?? throw new MissingMethodException(typeof(NAncientEventLayout).FullName, "get_IsDialogueOnLastLine"))
@@ -130,6 +135,7 @@ internal static class NeowInputRouter
         private readonly IRerollBridge _bridge;
         private readonly RerollUiSettings _settings;
         private ViewStage _stage;
+        private ReflowDiagnosticState _reflowDiag = ReflowDiagnosticState.None;
         private Button? _button;
         private bool _inputAliveLogged; // Diagnostic counter only, not gameplay state.
 
@@ -276,6 +282,7 @@ internal static class NeowInputRouter
                 _stage != ViewStage.Refreshing || _model.IsFinished) return;
 
             _stage = ViewStage.Reflowed;
+            _reflowDiag = ReflowDiagnosticState.Pending;
             ReflowOptions(_layout, 0);
             NeowMeasuredReflow.Schedule(_layout, OnReflowSettled);
             TryCompleteRefresh();
@@ -298,6 +305,9 @@ internal static class NeowInputRouter
         private void OnReflowSettled()
         {
             if (_stage == ViewStage.Detached) return;
+            _reflowDiag = EvaluateSettledLayoutBounds(_layout)
+                ? ReflowDiagnosticState.SettledWithinBounds
+                : ReflowDiagnosticState.SettledFailedOrClipped;
             TryCompleteRefresh();
             Refresh();
         }
@@ -333,8 +343,75 @@ internal static class NeowInputRouter
             if (NeowMeasuredReflow.IsPending(_layout)) return;
             if (_bridge.IsAwaitingProtocolResume(_model)) return;
 
+            if (_reflowDiag == ReflowDiagnosticState.Pending)
+                _reflowDiag = ReflowDiagnosticState.ExitedPendingWithoutCallback;
+
             _stage = ViewStage.Options;
-            Log.Info("[NeowRerollMod] reroll-complete");
+            switch (_reflowDiag)
+            {
+                case ReflowDiagnosticState.SettledWithinBounds:
+                    Log.Info("[NeowRerollMod] reroll-complete: reflow=complete (options within visible bounds; verify measured-reflow complete log)");
+                    break;
+                case ReflowDiagnosticState.SettledFailedOrClipped:
+                    Log.Warn("[NeowRerollMod] reroll-unlocked-after-reflow-failed: reflow=failed-or-clipped (see measured-reflow failed log; safe retry/exit preserved)");
+                    break;
+                default:
+                    Log.Warn("[NeowRerollMod] reroll-unlocked-after-reflow-exit-pending: reflow=exited-pending-without-callback (safe retry/exit preserved)");
+                    break;
+            }
+            _reflowDiag = ReflowDiagnosticState.None;
+        }
+
+        private static bool EvaluateSettledLayoutBounds(NAncientEventLayout layout)
+        {
+            try
+            {
+                if (!GodotObject.IsInstanceValid(layout) || !layout.IsInsideTree())
+                    return false;
+                if (HostContainerField?.GetValue(layout) is not Control host ||
+                    OptionsContainerField?.GetValue(layout) is not Container options ||
+                    !GodotObject.IsInstanceValid(host) || !GodotObject.IsInstanceValid(options) ||
+                    !options.IsInsideTree())
+                    return false;
+
+                Rect2 visibleArea = new Rect2(Vector2.Zero, host.Size);
+                Transform2D hostXform = host.GetGlobalTransformWithCanvas();
+                Rect2 area = TransformRect(hostXform, visibleArea).Intersection(host.GetViewport().GetVisibleRect());
+                for (Node? node = host.GetParent(); node is not null; node = node.GetParent())
+                {
+                    if (node is Control clip && clip.ClipContents)
+                        area = area.Intersection(TransformRect(clip.GetGlobalTransformWithCanvas(), new Rect2(Vector2.Zero, clip.Size)));
+                }
+
+                int visibleChildren = 0;
+                for (int i = 0; i < options.GetChildCount(); i++)
+                {
+                    if (options.GetChild(i) is not Control child || !child.Visible) continue;
+                    visibleChildren++;
+                    if (child.FocusMode != Control.FocusModeEnum.All) return false;
+                    Rect2 childRect = TransformRect(child.GetGlobalTransformWithCanvas(), new Rect2(Vector2.Zero, child.Size));
+                    if (childRect.Size.X <= 0 || childRect.Size.Y <= 0) return false;
+                    if (childRect.End.Y > area.End.Y + 1.0f || childRect.Position.Y < area.Position.Y - 1.0f) return false;
+                }
+                return visibleChildren > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Rect2 TransformRect(Transform2D transform, Rect2 rect)
+        {
+            Vector2 a = transform * rect.Position;
+            Vector2 b = transform * new Vector2(rect.End.X, rect.Position.Y);
+            Vector2 c = transform * rect.End;
+            Vector2 d = transform * new Vector2(rect.Position.X, rect.End.Y);
+            float left = MathF.Min(MathF.Min(a.X, b.X), MathF.Min(c.X, d.X));
+            float right = MathF.Max(MathF.Max(a.X, b.X), MathF.Max(c.X, d.X));
+            float top = MathF.Min(MathF.Min(a.Y, b.Y), MathF.Min(c.Y, d.Y));
+            float bottom = MathF.Max(MathF.Max(a.Y, b.Y), MathF.Max(c.Y, d.Y));
+            return new Rect2(left, top, right - left, bottom - top);
         }
 
         internal void Refresh()

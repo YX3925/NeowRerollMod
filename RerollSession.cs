@@ -42,6 +42,7 @@ public sealed class RerollSession
     public string? LastCommittedDigest => _lastCommittedDigest;
     public ulong LastCommittedSeed { get; private set; }
     public string CurrentPageDigest { get; private set; }
+    public bool IsNativeStateUncertain { get; private set; }
 
     public RerollSession(Neow model, bool isPreFinished, ulong? maxRerolls, bool strictMultiplayer = false)
     {
@@ -71,6 +72,27 @@ public sealed class RerollSession
     public bool MatchesCurrentPage(ReadOnlySpan<byte> expectedDigest) =>
         MatchesBaseline() && RerollDeterminism.DigestsEqual(_currentPageDigestBytes, expectedDigest);
 
+    // On-demand verification at commit/choice boundaries (never per-frame): verifies option references,
+    // _generatedOptions cache identity, and live TextKey / Relic.Id.Entry digest against expectedDigest.
+    public bool VerifyLivePageIntegrity(ReadOnlySpan<byte> expectedDigest)
+    {
+        if (!MatchesBaseline() || !HasMatchingGeneratedCache())
+            return false;
+
+        try
+        {
+            byte[] liveDigest = RerollDeterminism.OptionDigestBytes(Generation, LastCommittedSeed, _model.CurrentOptions);
+            return RerollDeterminism.DigestsEqual(liveDigest, _currentPageDigestBytes) &&
+                   RerollDeterminism.DigestsEqual(liveDigest, expectedDigest);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool VerifyLivePageIntegrity() => VerifyLivePageIntegrity(_currentPageDigestBytes);
+
     public bool HasExactOptionReference(int index, EventOption option) =>
         index >= 0 && index < _model.CurrentOptions.Count &&
         ReferenceEquals(_model.CurrentOptions[index], option) &&
@@ -87,6 +109,17 @@ public sealed class RerollSession
     public bool TryBeginChoice(ulong expectedGeneration)
     {
         if (Phase != RerollPhase.Ready || expectedGeneration != Generation || !MatchesBaseline())
+            return false;
+        Phase = RerollPhase.ChoiceSubmitted;
+        return true;
+    }
+
+    // Used in singleplayer after a safe pre-publish failure (e.g. UI attach or Prepare failure where
+    // both _generatedOptions and Rng were cleanly restored and the baseline page is intact).
+    public bool TryBeginChoiceAfterSafeFailure(ulong expectedGeneration)
+    {
+        if (IsNativeStateUncertain || Phase != RerollPhase.Faulted ||
+            expectedGeneration != Generation || !MatchesBaseline() || !HasMatchingGeneratedCache())
             return false;
         Phase = RerollPhase.ChoiceSubmitted;
         return true;
@@ -131,6 +164,7 @@ public sealed class RerollSession
 
                 if (restoreGeneratedEx is not null || restoreRngEx is not null)
                 {
+                    IsNativeStateUncertain = true;
                     Phase = RerollPhase.Faulted;
                     if (bodyException is null && restoreGeneratedEx is not null && restoreRngEx is null)
                         throw restoreGeneratedEx;
@@ -146,9 +180,17 @@ public sealed class RerollSession
             }
 
             if (bodyException is not null)
+            {
+                if (!MatchesBaseline() || !HasMatchingGeneratedCache())
+                    IsNativeStateUncertain = true;
                 throw bodyException;
+            }
 
-            if (!MatchesBaseline()) throw Error("Native generation changed the active page.");
+            if (!MatchesBaseline())
+            {
+                IsNativeStateUncertain = true;
+                throw Error("Native generation changed the active page.");
+            }
             byte[] digestBytes = RerollDeterminism.OptionDigestBytes(nextGeneration, seed, options!);
             string digest = Convert.ToHexString(digestBytes);
             _pending = new Candidate(nextGeneration, seed, digest, digestBytes, options!);
@@ -157,6 +199,8 @@ public sealed class RerollSession
         }
         catch
         {
+            if (!MatchesBaseline() || !HasMatchingGeneratedCache())
+                IsNativeStateUncertain = true;
             Phase = RerollPhase.Faulted;
             throw;
         }
@@ -195,6 +239,7 @@ public sealed class RerollSession
         catch
         {
             // StateChanged may throw AFTER SetEventState has changed the model. Do not pretend to roll back.
+            IsNativeStateUncertain = true;
             Phase = RerollPhase.Faulted;
             throw;
         }
@@ -223,7 +268,10 @@ public sealed class RerollSession
         if (Phase == RerollPhase.Faulted) return;
         if (_model.IsFinished) { Finish(); return; }
         if (Phase != RerollPhase.ChoiceSubmitted && !MatchesBaseline())
+        {
+            IsNativeStateUncertain = true;
             Phase = RerollPhase.Faulted;
+        }
     }
 
     public void Finish()

@@ -174,10 +174,27 @@ public sealed class LocalRerollBridge : IRerollBridge
         if (!_sessions.TryGetValue(model, out var session))
             return true;
 
-        ulong lockedGen = session.Generation;
-        if (!session.TryBeginChoice(lockedGen))
+        if (session.IsNativeStateUncertain)
         {
-            Log.Info("[NeowRerollMod] choice-rejected: session not ready");
+            Log.Error($"[NeowRerollMod] choice-rejected: native state uncertain after publish fault (index={index}).");
+            return false;
+        }
+
+        ulong lockedGen = session.Generation;
+        bool choiceAcquired = session.TryBeginChoice(lockedGen);
+        if (!choiceAcquired && _faulted.TryGetValue(model, out _))
+        {
+            // P1-05: Safe UI/entry/Prepare failures disable further rerolls while preserving verified native choice.
+            choiceAcquired = session.TryBeginChoiceAfterSafeFailure(lockedGen);
+            if (choiceAcquired)
+            {
+                Log.Info($"[NeowRerollMod] choice-allowed-after-safe-fault: index={index}, gen={lockedGen}");
+            }
+        }
+
+        if (!choiceAcquired)
+        {
+            Log.Info($"[NeowRerollMod] choice-rejected: session not ready (phase={session.Phase}, uncertain={session.IsNativeStateUncertain})");
             return false;
         }
 
@@ -209,15 +226,36 @@ public sealed class LocalRerollBridge : IRerollBridge
 
     public void NotifyFault(Neow model, Exception exception)
     {
+        bool uncertainNativeState = false;
         if (model is not null)
         {
             _faulted.AddOrUpdate(model, new object());
             if (_sessions.TryGetValue(model, out var session))
             {
-                session.ForceFault();
+                if (session.IsNativeStateUncertain ||
+                    session.Phase == RerollPhase.Publishing ||
+                    !session.MatchesCurrentBaseline())
+                {
+                    uncertainNativeState = true;
+                    session.ForceFault();
+                }
+                else if (session.Phase is RerollPhase.Reserved or RerollPhase.Prepared)
+                {
+                    // Safe pre-commit failure: clean up pending candidate without locking verified native choices.
+                    try { session.AbortBeforeCommit(); }
+                    catch
+                    {
+                        uncertainNativeState = true;
+                        session.ForceFault();
+                    }
+                }
             }
         }
-        Log.Error($"[NeowRerollMod] Reroll fault on Neow (Owner: {model?.Owner?.NetId}): {exception}");
+
+        string mode = uncertainNativeState
+            ? "uncertain-native-state (reroll and native choice blocked)"
+            : "safe-failure (reroll disabled; verified native choice preserved)";
+        Log.Error($"[NeowRerollMod] SP reroll fault [{mode}] on Neow (Owner: {model?.Owner?.NetId}): {exception}");
         if (model is not null)
         {
             SafeRaiseAvailabilityChanged(model);

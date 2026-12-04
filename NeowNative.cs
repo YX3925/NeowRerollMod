@@ -15,6 +15,7 @@ using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Lobby;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Multiplayer.Transport;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Runs;
@@ -23,11 +24,19 @@ namespace NeowRerollDraft;
 
 internal static class NeowNative
 {
+    internal sealed record CapabilityGateBindings(
+        MethodInfo? PeerVersionInfoLocalDefault,
+        MethodInfo? StartRunLobbyHandleJoinRequest,
+        MethodInfo? StartRunLobbyBeginRunForAllPlayers,
+        MethodInfo? NGameStartNewMultiplayerRun,
+        MethodInfo? RunManagerSetUpNewMultiplayer);
+
     internal sealed record MultiplayerBindings(
         MethodInfo MessageTypesInitialize,
         MethodInfo PeerVersionInfoLocalDefault,
         MethodInfo StartRunLobbyHandleJoinRequest,
         MethodInfo StartRunLobbyBeginRunForAllPlayers,
+        MethodInfo NGameStartNewMultiplayerRun,
         MethodInfo RunManagerSetUpNewMultiplayer,
         MethodInfo RunManagerCleanUp,
         ConstructorInfo EventSynchronizerCtor,
@@ -70,6 +79,29 @@ internal static class NeowNative
             throw new InvalidOperationException("AncientEventModel._generatedOptions type mismatch.");
     }
 
+    internal static CapabilityGateBindings TryResolveCapabilityGate()
+    {
+        return new CapabilityGateBindings(
+            PeerVersionInfoLocalDefault: AccessTools.DeclaredMethod(
+                typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault), Type.EmptyTypes),
+            StartRunLobbyHandleJoinRequest: AccessTools.DeclaredMethod(
+                typeof(StartRunLobby), "HandleClientLobbyJoinRequestMessage",
+                new[] { typeof(ClientLobbyJoinRequestMessage), typeof(ulong) }),
+            StartRunLobbyBeginRunForAllPlayers: AccessTools.DeclaredMethod(
+                typeof(StartRunLobby), "BeginRunForAllPlayers",
+                new[] { typeof(string), typeof(List<ModifierModel>) }),
+            NGameStartNewMultiplayerRun: AccessTools.DeclaredMethod(
+                typeof(NGame), nameof(NGame.StartNewMultiplayerRun),
+                new[]
+                {
+                    typeof(StartRunLobby), typeof(bool), typeof(IReadOnlyList<ActModel>),
+                    typeof(IReadOnlyList<ModifierModel>), typeof(string), typeof(int), typeof(DateTimeOffset?)
+                }),
+            RunManagerSetUpNewMultiplayer: AccessTools.DeclaredMethod(
+                typeof(RunManager), nameof(RunManager.SetUpNewMultiplayer),
+                new[] { typeof(RunState), typeof(StartRunLobby), typeof(bool), typeof(DateTimeOffset?) }));
+    }
+
     internal static MultiplayerBindings ValidateMultiplayer()
     {
         return new MultiplayerBindings(
@@ -83,6 +115,10 @@ internal static class NeowNative
             StartRunLobbyBeginRunForAllPlayers: RequireMethod(
                 typeof(StartRunLobby), "BeginRunForAllPlayers",
                 typeof(string), typeof(List<ModifierModel>)),
+            NGameStartNewMultiplayerRun: RequireMethod(
+                typeof(NGame), nameof(NGame.StartNewMultiplayerRun),
+                typeof(StartRunLobby), typeof(bool), typeof(IReadOnlyList<ActModel>),
+                typeof(IReadOnlyList<ModifierModel>), typeof(string), typeof(int), typeof(DateTimeOffset?)),
             RunManagerSetUpNewMultiplayer: RequireMethod(
                 typeof(RunManager), nameof(RunManager.SetUpNewMultiplayer),
                 typeof(RunState), typeof(StartRunLobby), typeof(bool), typeof(DateTimeOffset?)),

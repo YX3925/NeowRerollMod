@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
@@ -12,16 +13,52 @@ using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Lobby;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Multiplayer.Transport;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace NeowRerollDraft;
 
-// Explicitly bound multiplayer Harmony patch group.
+// Explicitly bound multiplayer Harmony patch groups.
 // Intentionally does NOT carry [HarmonyPatch] attributes so PatchAll() only installs the
 // local/singleplayer patch group and MP failure can never break singleplayer startup.
 internal static class NeowMultiplayerPatches
 {
+    // Minimal capability gate installed independently of full MP runtime patches so
+    // PeerVersionInfo.LocalDefault() still emits NeowRerollProtocol-unavailable and standard MP
+    // launches fail closed even if MP runtime patching fails and rolls back.
+    internal const string CapabilityGateHarmonyId = "NeowRerollMod.CapabilityGate";
     internal const string MultiplayerHarmonyId = "NeowRerollMod.Multiplayer";
+
+    internal static void InstallCapabilityGate(Harmony capHarmony)
+    {
+        ArgumentNullException.ThrowIfNull(capHarmony);
+        NeowNative.CapabilityGateBindings gate = NeowNative.TryResolveCapabilityGate();
+        int installedCount = 0;
+
+        if (TryPatchGate(capHarmony, gate.PeerVersionInfoLocalDefault,
+            "PeerVersionInfo.LocalDefault", postfix: Method(nameof(PeerVersionInfoLocalDefaultPostfix))))
+            installedCount++;
+
+        if (TryPatchGate(capHarmony, gate.StartRunLobbyHandleJoinRequest,
+            "StartRunLobby.HandleClientLobbyJoinRequestMessage", prefix: Method(nameof(StartRunLobbyHandleJoinRequestPrefix))))
+            installedCount++;
+
+        if (TryPatchGate(capHarmony, gate.StartRunLobbyBeginRunForAllPlayers,
+            "StartRunLobby.BeginRunForAllPlayers", prefix: Method(nameof(StartRunLobbyBeginRunForAllPlayersPrefix))))
+            installedCount++;
+
+        if (TryPatchGate(capHarmony, gate.NGameStartNewMultiplayerRun,
+            "NGame.StartNewMultiplayerRun", prefix: Method(nameof(NGameStartNewMultiplayerRunPrefix))))
+            installedCount++;
+
+        if (TryPatchGate(capHarmony, gate.RunManagerSetUpNewMultiplayer,
+            "RunManager.SetUpNewMultiplayer",
+            prefix: Method(nameof(RunManagerSetUpNewMultiplayerPrefix)),
+            finalizer: Method(nameof(RunManagerSetUpNewMultiplayerFinalizer))))
+            installedCount++;
+
+        Log.Info($"[NeowRerollMod] Capability gate patch group installed ({CapabilityGateHarmonyId}, count={installedCount}/5).");
+    }
 
     internal static void Install(Harmony mpHarmony)
     {
@@ -37,29 +74,12 @@ internal static class NeowMultiplayerPatches
                 b.MessageTypesInitialize,
                 postfix: Method(nameof(MessageTypesInitializePostfix)));
 
-            // 2. PeerVersionInfo.LocalDefault() Postfix (protocol compatibility marker)
-            mpHarmony.Patch(
-                b.PeerVersionInfoLocalDefault,
-                postfix: Method(nameof(PeerVersionInfoLocalDefaultPostfix)));
-
-            // 3. Lobby admission & run-start preflight checks
-            mpHarmony.Patch(
-                b.StartRunLobbyHandleJoinRequest,
-                prefix: Method(nameof(StartRunLobbyHandleJoinRequestPrefix)));
-            mpHarmony.Patch(
-                b.StartRunLobbyBeginRunForAllPlayers,
-                prefix: Method(nameof(StartRunLobbyBeginRunForAllPlayersPrefix)));
-
-            // 4. Fresh standard multiplayer run intent & RunManager cleanup
-            mpHarmony.Patch(
-                b.RunManagerSetUpNewMultiplayer,
-                prefix: Method(nameof(RunManagerSetUpNewMultiplayerPrefix)),
-                finalizer: Method(nameof(RunManagerSetUpNewMultiplayerFinalizer)));
+            // 2. RunManager cleanup
             mpHarmony.Patch(
                 b.RunManagerCleanUp,
                 prefix: Method(nameof(RunManagerCleanUpPrefix)));
 
-            // 5. EventSynchronizer lifecycle & choice arbitration
+            // 3. EventSynchronizer lifecycle & choice arbitration
             mpHarmony.Patch(
                 b.EventSynchronizerCtor,
                 postfix: Method(nameof(EventSynchronizerCtorPostfix)));
@@ -82,12 +102,12 @@ internal static class NeowMultiplayerPatches
                 prefix: Method(nameof(EventSynchronizerHandleEventOptionChosenPrefix)),
                 finalizer: Method(nameof(EventSynchronizerHandleEventOptionChosenFinalizer)));
 
-            // 6. RunLocationTargetedMessageBuffer location freeze & tombstoning
+            // 4. RunLocationTargetedMessageBuffer location freeze & tombstoning
             mpHarmony.Patch(
                 b.BufferOnLocationChanged,
                 postfix: Method(nameof(BufferOnLocationChangedPostfix)));
 
-            // 7. Host / Client packet ingress guard & simulation-thread Update driver
+            // 5. Host / Client packet ingress guard & simulation-thread Update driver
             mpHarmony.Patch(
                 b.NetHostOnPacketReceived,
                 prefix: Method(nameof(NetHostOnPacketReceivedPrefix)));
@@ -107,14 +127,45 @@ internal static class NeowMultiplayerPatches
             // If MessageTypes.Initialize() already ran prior to ModEntry.Init(), inspect table now passively.
             if (NeowMultiplayerCompatibility.TryGetSnapshot(out var snap, out _))
             {
-                Log.Info($"[NeowRerollMod] message-table: already initialized at mod startup (count={snap!.MessageCount}, protocolId={snap.ProtocolMessageId}).");
+                Log.Info($"[NeowRerollMod] message-table: already initialized at mod startup (count={snap!.MessageCount}, " +
+                         $"protocolId={snap.ProtocolMessageId}, optionChosenId={snap.OptionIndexChosenMessageId}, " +
+                         $"joinRequestId={snap.JoinRequestMessageId}, joinResponseId={snap.JoinResponseMessageId}, " +
+                         $"initialGameInfoId={snap.InitialGameInfoMessageId}).");
             }
         }
         catch (Exception ex)
         {
+            // Roll back only the MP runtime group; keep CapabilityGateHarmonyId intact so unavailable marker
+            // and standard multiplayer launch rejection stay active while singleplayer keeps working.
             try { mpHarmony.UnpatchAll(MultiplayerHarmonyId); } catch { }
             NeowMultiplayerCompatibility.SetMultiplayerPatchesState(installed: false, error: ex.Message);
             throw;
+        }
+    }
+
+    private static bool TryPatchGate(
+        Harmony harmony,
+        MethodInfo? target,
+        string label,
+        HarmonyMethod? prefix = null,
+        HarmonyMethod? postfix = null,
+        HarmonyMethod? finalizer = null)
+    {
+        if (target is null)
+        {
+            Log.Error($"[NeowRerollMod] capability-gate: missing target method {label}.");
+            return false;
+        }
+
+        try
+        {
+            harmony.Patch(target, prefix: prefix, postfix: postfix, finalizer: finalizer);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[NeowRerollMod] capability-gate: failed to patch {label}: {ex.Message}");
+            return false;
         }
     }
 
@@ -195,18 +246,86 @@ internal static class NeowMultiplayerPatches
         return false;
     }
 
+    // Upper-level launch abort path (P0-02): prevents RunState creation, SetUpNewMultiplayer, and StartRun
+    // when standard modifier-free multiplayer compatibility fails (including MP patches unavailable).
+    // NCharacterSelectScreen.StartNewMultiplayerRun catches the faulted task, calls CleanUpLobby, and returns to main menu.
+    private static bool NGameStartNewMultiplayerRunPrefix(
+        StartRunLobby __0,
+        IReadOnlyList<ModifierModel>? __3,
+        ref Task<RunState> __result)
+    {
+        if (__0 is null)
+            return true;
+
+        NetGameType netType = __0.NetService.Type;
+        if (netType is not (NetGameType.Host or NetGameType.Client))
+            return true;
+
+        // Non-standard or modifier runs pass through natively.
+        if (__0.GameMode != GameMode.Standard ||
+            __0.Modifiers.Count != 0 ||
+            (__3 is not null && __3.Count != 0) ||
+            __0.Players.Count <= 1)
+        {
+            return true;
+        }
+
+        if (NeowMultiplayerCompatibility.ValidateLobbyRoster(__0, out string reason))
+            return true;
+
+        Log.Error($"[NeowRerollMod] lobby-incompatible: aborting NGame.StartNewMultiplayerRun before run setup ({reason}).");
+        try
+        {
+            if (__0.NetService.IsConnected)
+                __0.NetService.Disconnect(NetError.ModMismatch);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[NeowRerollMod] Disconnect during NGame.StartNewMultiplayerRun abort failed: {ex.Message}");
+        }
+
+        __result = Task.FromException<RunState>(
+            new InvalidOperationException($"[NeowRerollMod] Aborting incompatible multiplayer run: {reason}"));
+        return false;
+    }
+
     private static void RunManagerSetUpNewMultiplayerPrefix(
         RunState __0,
         StartRunLobby __1,
         bool __2,
         DateTimeOffset? __3)
     {
-        NeowRerollRuntime.MultiplayerBridge?.OnSetUpNewMultiplayerPrefix(__0, __1);
+        if (NeowRerollRuntime.MultiplayerBridge is { } mp)
+        {
+            mp.OnSetUpNewMultiplayerPrefix(__0, __1);
+            return;
+        }
+
+        // Defense in depth if capability gate is installed without MultiplayerBridge configured.
+        if (__0 is not null && __1 is not null &&
+            __1.NetService.Type is (NetGameType.Host or NetGameType.Client) &&
+            __1.GameMode == GameMode.Standard &&
+            __1.Modifiers.Count == 0 &&
+            __0.Modifiers.Count == 0 &&
+            __0.Players.Count > 1 &&
+            !NeowMultiplayerCompatibility.ValidateRunSetupRoster(__1, __0, out string reason))
+        {
+            Log.Error($"[NeowRerollMod] lobby-incompatible: SetUpNewMultiplayer rejected standard candidate without MP bridge ({reason}); aborting run startup.");
+            try
+            {
+                if (__1.NetService.IsConnected)
+                    __1.NetService.Disconnect(NetError.ModMismatch);
+            }
+            catch { }
+            throw new InvalidOperationException($"[NeowRerollMod] Aborting incompatible multiplayer run setup: {reason}");
+        }
     }
 
-    private static void RunManagerSetUpNewMultiplayerFinalizer(Exception? __exception)
+    private static Exception? RunManagerSetUpNewMultiplayerFinalizer(RunManager __instance, Exception? __exception)
     {
-        NeowRerollRuntime.MultiplayerBridge?.OnSetUpNewMultiplayerFinalizer(__exception);
+        if (NeowRerollRuntime.MultiplayerBridge is { } mp)
+            return mp.OnSetUpNewMultiplayerFinalizer(__instance, __exception);
+        return __exception;
     }
 
     private static void RunManagerCleanUpPrefix(RunManager __instance, bool __0)
@@ -305,66 +424,98 @@ internal static class NeowMultiplayerPatches
         NetTransferMode __2,
         int __3)
     {
-        if (!NeowRerollProtocolMessageV1.TryReadBusHeader(__1, out byte msgId, out ulong headerSender))
+        if (__1 is null || __1.Length == 0)
             return true;
 
         if (!NeowMultiplayerCompatibility.TryGetSnapshot(out var snap, out _))
             return true;
 
-        // 1. Custom Neow protocol packet: verify framing, exact length, transport-sender alignment, and client role.
-        if (msgId == snap!.ProtocolMessageId)
+        byte msgId = __1[0];
+
+        try
         {
-            if (!NeowRerollProtocolMessageV1.TryInspectIngressPacket(
-                    __1, out ulong embeddedSender, out NeowWireKind kind, out _, out string? err))
+            // 1. Custom Neow protocol packet: intercept even truncated (< 9B) frames before native decode.
+            if (msgId == snap!.ProtocolMessageId)
             {
-                Log.Error($"[NeowRerollMod] host-ingress-rejected: malformed protocol packet from peer={__0}: {err}");
-                NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Malformed protocol packet: {err}");
-                return false;
+                if (!NeowRerollProtocolMessageV1.TryInspectIngressPacket(
+                        __1, out ulong embeddedSender, out NeowWireKind kind, out _, out string? err))
+                {
+                    Log.Error($"[NeowRerollMod] host-ingress-rejected: malformed protocol packet from peer={__0} (len={__1.Length}): {err}");
+                    NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Malformed protocol packet: {err}");
+                    return false;
+                }
+
+                if (embeddedSender != __0)
+                {
+                    Log.Error($"[NeowRerollMod] host-ingress-rejected: protocol sender spoof transport={__0}, header={embeddedSender}");
+                    NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Protocol sender mismatch transport={__0}, header={embeddedSender}");
+                    return false;
+                }
+
+                if (!NeowRerollProtocolMessageV1.IsAllowedFromClientToHost(kind))
+                {
+                    Log.Error($"[NeowRerollMod] host-ingress-rejected: disallowed client kind={kind} from peer={__0}");
+                    NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Disallowed client wire kind {kind}");
+                    return false;
+                }
+
+                return true;
             }
 
-            if (embeddedSender != __0)
+            // 2. Native ClientLobbyJoinRequestMessage: prevent truncated/spoofed sender header before StartRunLobby handles it.
+            if (msgId == snap.JoinRequestMessageId)
             {
-                Log.Error($"[NeowRerollMod] host-ingress-rejected: protocol sender spoof transport={__0}, header={embeddedSender}");
-                NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Protocol sender mismatch transport={__0}, header={embeddedSender}");
-                return false;
+                if (!NeowRerollProtocolMessageV1.TryReadBusHeader(__1, out _, out ulong joinHeaderSender))
+                {
+                    Log.Error($"[NeowRerollMod] lobby-incompatible: truncated join-request from peer={__0} (len={__1.Length}).");
+                    try { __instance.DisconnectClient(__0, NetError.ModMismatch); } catch { }
+                    return false;
+                }
+
+                if (joinHeaderSender != __0)
+                {
+                    Log.Error($"[NeowRerollMod] lobby-incompatible: join-request sender spoof transport={__0}, header={joinHeaderSender}");
+                    try { __instance.DisconnectClient(__0, NetError.ModMismatch); } catch { }
+                    return false;
+                }
+                return true;
             }
 
-            if (!NeowRerollProtocolMessageV1.IsAllowedFromClientToHost(kind))
+            // 3. Native OptionIndexChosenMessage during active controlled Neow visit or with tombstoned Neow location:
+            //    perform read-only sender, location, phase, and duplicate/conflict pre-check BEFORE native BroadcastMessage relays it.
+            if (msgId == snap.OptionIndexChosenMessageId &&
+                NeowRerollRuntime.MultiplayerBridge is { } mp &&
+                mp.HasActiveControlledVisit(__instance))
             {
-                Log.Error($"[NeowRerollMod] host-ingress-rejected: disallowed client kind={kind} from peer={__0}");
-                NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Disallowed client wire kind {kind}");
-                return false;
+                if (!NeowRerollProtocolMessageV1.TryInspectOptionIndexChosenPacket(
+                        __1, out ulong optSender, out OptionIndexType optType, out uint optIndex, out RunLocation optLoc, out string? optErr))
+                {
+                    Log.Error($"[NeowRerollMod] host-ingress-rejected: malformed OptionIndexChosenMessage from peer={__0} (len={__1.Length}): {optErr}");
+                    mp.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Malformed OptionIndexChosenMessage: {optErr}");
+                    return false;
+                }
+
+                if (optSender != __0)
+                {
+                    Log.Error($"[NeowRerollMod] host-ingress-rejected: OptionIndexChosenMessage sender spoof transport={__0}, header={optSender}");
+                    mp.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"OptionIndexChosenMessage sender spoof transport={__0}, header={optSender}");
+                    return false;
+                }
+
+                if (optType == OptionIndexType.Event)
+                {
+                    return mp.PreCheckHostInboundOptionChoice(__instance, __0, (int)optIndex, optLoc);
+                }
             }
 
             return true;
         }
-
-        // 2. Native ClientLobbyJoinRequestMessage: prevent sender header override spoof before StartRunLobby handles it.
-        if (msgId == snap.JoinRequestMessageId)
+        catch (Exception ex)
         {
-            if (headerSender != __0)
-            {
-                Log.Error($"[NeowRerollMod] lobby-incompatible: join-request sender spoof transport={__0}, header={headerSender}");
-                try { __instance.DisconnectClient(__0, NetError.ModMismatch); } catch { }
-                return false;
-            }
-            return true;
+            Log.Error($"[NeowRerollMod] host-ingress-exception (msgId={msgId}, peer={__0}, len={__1.Length}): {ex}");
+            NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.NativeFailure, $"Host ingress guard threw {ex.GetType().Name}: {ex.Message}");
+            return false;
         }
-
-        // 3. Native OptionIndexChosenMessage during active controlled Neow run: prevent header sender spoof before BroadcastMessage.
-        if (msgId == snap.OptionIndexChosenMessageId &&
-            NeowRerollRuntime.MultiplayerBridge is { } mp &&
-            mp.HasActiveControlledVisit(__instance))
-        {
-            if (headerSender != __0)
-            {
-                Log.Error($"[NeowRerollMod] host-ingress-rejected: OptionIndexChosenMessage sender spoof transport={__0}, header={headerSender}");
-                mp.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"OptionIndexChosenMessage sender spoof transport={__0}, header={headerSender}");
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private static void NetHostUpdatePostfix(NetHostGameService __instance)
@@ -379,40 +530,49 @@ internal static class NeowMultiplayerPatches
         NetTransferMode __2,
         int __3)
     {
-        if (!NeowRerollProtocolMessageV1.TryReadBusHeader(__1, out byte msgId, out _))
+        if (__1 is null || __1.Length == 0)
             return true;
 
         if (!NeowMultiplayerCompatibility.TryGetSnapshot(out var snap, out _))
             return true;
 
         // Only inspect our own protocol message on client; native OptionIndexChosenMessage preserves Host relay semantics.
-        if (msgId != snap!.ProtocolMessageId)
+        if (__1[0] != snap!.ProtocolMessageId)
             return true;
 
-        if (!NeowRerollProtocolMessageV1.TryInspectIngressPacket(
-                __1, out ulong embeddedSender, out NeowWireKind kind, out _, out string? err))
+        try
         {
-            Log.Error($"[NeowRerollMod] client-ingress-rejected: malformed protocol packet from {__0}: {err}");
-            NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Malformed protocol packet: {err}");
+            if (!NeowRerollProtocolMessageV1.TryInspectIngressPacket(
+                    __1, out ulong embeddedSender, out NeowWireKind kind, out _, out string? err))
+            {
+                Log.Error($"[NeowRerollMod] client-ingress-rejected: malformed protocol packet from {__0} (len={__1.Length}): {err}");
+                NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Malformed protocol packet: {err}");
+                return false;
+            }
+
+            ulong? hostNetId = __instance.NetClient?.HostNetId;
+            if (!hostNetId.HasValue || __0 != hostNetId.Value || embeddedSender != hostNetId.Value)
+            {
+                Log.Error($"[NeowRerollMod] client-ingress-rejected: non-host protocol sender transport={__0}, header={embeddedSender}, host={hostNetId}");
+                NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Non-host protocol sender transport={__0}, header={embeddedSender}");
+                return false;
+            }
+
+            if (!NeowRerollProtocolMessageV1.IsAllowedFromHostToClient(kind))
+            {
+                Log.Error($"[NeowRerollMod] client-ingress-rejected: disallowed host kind={kind}");
+                NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Disallowed host wire kind {kind}");
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[NeowRerollMod] client-ingress-exception (peer={__0}, len={__1.Length}): {ex}");
+            NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.NativeFailure, $"Client ingress guard threw {ex.GetType().Name}: {ex.Message}");
             return false;
         }
-
-        ulong? hostNetId = __instance.NetClient?.HostNetId;
-        if (!hostNetId.HasValue || __0 != hostNetId.Value || embeddedSender != hostNetId.Value)
-        {
-            Log.Error($"[NeowRerollMod] client-ingress-rejected: non-host protocol sender transport={__0}, header={embeddedSender}, host={hostNetId}");
-            NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Non-host protocol sender transport={__0}, header={embeddedSender}");
-            return false;
-        }
-
-        if (!NeowRerollProtocolMessageV1.IsAllowedFromHostToClient(kind))
-        {
-            Log.Error($"[NeowRerollMod] client-ingress-rejected: disallowed host kind={kind}");
-            NeowRerollRuntime.MultiplayerBridge?.FaultActiveScopeForService(__instance, NeowWireReason.InvalidPhase, $"Disallowed host wire kind {kind}");
-            return false;
-        }
-
-        return true;
     }
 
     private static void NetClientUpdatePostfix(NetClientGameService __instance)

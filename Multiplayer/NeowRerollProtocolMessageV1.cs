@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Multiplayer.Transport;
 using MegaCrit.Sts2.Core.Runs;
@@ -106,36 +107,14 @@ public struct NeowRerollProtocolMessageV1 : INetMessage, IRunLocationTargetedMes
         Digest = new byte[DigestLength];
         reader.ReadBytes(Digest, DigestLength);
 
-        // Bounds-check variable-width RunLocation before invoking native reader.Read<RunLocation>().
+        // Bounds-check variable-width RunLocation bit-by-bit before invoking native reader.Read<RunLocation>().
         int locationStartBit = reader.BitPosition;
         int totalBits = reader.Buffer.Length * 8;
-        if (totalBits - locationStartBit < 6)
+        if (!TryValidateRunLocationBitBounds(reader.Buffer, locationStartBit, totalBits, out _, out _, out _, out _))
             return;
 
-        if ((locationStartBit & 7) == 0)
-        {
-            int startByte = locationStartBit >> 3;
-            int remainingBytes = reader.Buffer.Length - startByte;
-            var slice = new byte[remainingBytes];
-            Buffer.BlockCopy(reader.Buffer, startByte, slice, 0, remainingBytes);
-            var peek = new PacketReader();
-            peek.Reset(slice);
-            bool hasRoom = peek.ReadBool();
-            if (hasRoom)
-            {
-                if (totalBits - locationStartBit < 10)
-                    return;
-                _ = peek.ReadInt(4);
-            }
-            _ = peek.ReadInt(4); // actIndex
-            bool hasCoord = peek.ReadBool();
-            int neededBits = 6 + (hasRoom ? 4 : 0) + (hasCoord ? 16 : 0);
-            if (totalBits - locationStartBit < neededBits)
-                return;
-        }
-
         // Read<RunLocation>() uses the native variable-width format. The ingress
-        // guard has already validated its exact byte count before native dispatch.
+        // guard and bit-bounds check above have already verified it will not overrun reader.Buffer.
         TargetLocation = reader.Read<RunLocation>();
 
         WireValid = magic == Magic &&
@@ -268,11 +247,32 @@ public struct NeowRerollProtocolMessageV1 : INetMessage, IRunLocationTargetedMes
         var scratchDigest = new byte[DigestLength];
         reader.ReadBytes(scratchDigest, DigestLength);
 
-        // Location starts at bit 768 (0-based byte 96, bit 0)
+        // Location starts at bit 768 (0-based byte 96, bit 0).
+        // Validate bit budget BEFORE reading each optional field so truncated frames never throw IndexOutOfRangeException.
+        int totalBits = packetBytes.Length * 8;
+        int locationStartBit = reader.BitPosition;
+        if (totalBits - locationStartBit < 6)
+        {
+            error = $"Truncated RunLocation prefix: remainingBits={totalBits - locationStartBit} (< 6).";
+            return false;
+        }
+
         bool hasRoom = reader.ReadBool();
         if (hasRoom)
         {
+            // Need roomId (4) + actIndex (4) + hasCoord (1) = 9 remaining bits before reading across byte boundary.
+            if (totalBits - reader.BitPosition < 9)
+            {
+                error = $"Truncated RunLocation with hasRoom=true: packetBytes={packetBytes.Length}, remainingBits={totalBits - reader.BitPosition} (< 9).";
+                return false;
+            }
             _ = reader.ReadInt(4);
+        }
+
+        if (totalBits - reader.BitPosition < 5)
+        {
+            error = $"Truncated RunLocation actIndex/hasCoord: remainingBits={totalBits - reader.BitPosition} (< 5).";
+            return false;
         }
 
         _ = reader.ReadInt(4); // actIndex
@@ -288,6 +288,11 @@ public struct NeowRerollProtocolMessageV1 : INetMessage, IRunLocationTargetedMes
 
         if (hasCoord)
         {
+            if (totalBits - reader.BitPosition < 16)
+            {
+                error = $"Truncated RunLocation coord payload: remainingBits={totalBits - reader.BitPosition} (< 16).";
+                return false;
+            }
             _ = reader.ReadByte();
             _ = reader.ReadByte();
         }
@@ -299,6 +304,121 @@ public struct NeowRerollProtocolMessageV1 : INetMessage, IRunLocationTargetedMes
         }
 
         return true;
+    }
+
+    // Read-only bit-bounded inspector for native OptionIndexChosenMessage (Host pre-relay pre-check).
+    internal static bool TryInspectOptionIndexChosenPacket(
+        byte[] packetBytes,
+        out ulong embeddedSenderId,
+        out OptionIndexType optionType,
+        out uint optionIndex,
+        out RunLocation location,
+        out string? error)
+    {
+        embeddedSenderId = 0;
+        optionType = default;
+        optionIndex = 0;
+        location = default;
+        error = null;
+
+        if (packetBytes is null || packetBytes.Length < BusHeaderBytes)
+        {
+            error = $"OptionIndexChosenMessage shorter than bus header ({packetBytes?.Length ?? -1} < {BusHeaderBytes}).";
+            return false;
+        }
+
+        int maxEnumVal = 0;
+        foreach (int v in Enum.GetValues(typeof(OptionIndexType)))
+        {
+            if (v > maxEnumVal) maxEnumVal = v;
+        }
+        int enumBits = (int)Math.Ceiling(Math.Log2(maxEnumVal) + 1.0);
+        int totalBits = packetBytes.Length * 8;
+        int minBits = (BusHeaderBytes * 8) + enumBits + 4 + 6;
+        if (totalBits < minBits)
+        {
+            error = $"Truncated OptionIndexChosenMessage: totalBits={totalBits} < minBits={minBits}.";
+            return false;
+        }
+
+        var reader = new PacketReader();
+        reader.Reset(packetBytes);
+        _ = reader.ReadByte(); // message ID
+        embeddedSenderId = reader.ReadULong();
+        optionType = reader.ReadEnum<OptionIndexType>();
+        optionIndex = reader.ReadUInt(4);
+
+        if (!TryValidateRunLocationBitBounds(packetBytes, reader.BitPosition, totalBits, out _, out _, out _, out error))
+            return false;
+
+        location = reader.Read<RunLocation>();
+        return true;
+    }
+
+    // Pure bit-level bounds check for native RunLocation at any bit offset without overrunning buffer.
+    private static bool TryValidateRunLocationBitBounds(
+        byte[] buffer,
+        int startBit,
+        int totalBits,
+        out bool hasRoom,
+        out bool hasCoord,
+        out int expectedEndBit,
+        out string? error)
+    {
+        hasRoom = false;
+        hasCoord = false;
+        expectedEndBit = startBit;
+        error = null;
+
+        if (startBit < 0 || totalBits - startBit < 6)
+        {
+            error = $"Truncated RunLocation prefix: remainingBits={totalBits - startBit} (< 6).";
+            return false;
+        }
+
+        int cursor = startBit;
+        hasRoom = ReadBit(buffer, cursor);
+        cursor += 1;
+
+        if (hasRoom)
+        {
+            if (totalBits - cursor < 9)
+            {
+                error = $"Truncated RunLocation with hasRoom=true: remainingBits={totalBits - cursor} (< 9).";
+                return false;
+            }
+            cursor += 4; // roomId
+        }
+
+        if (totalBits - cursor < 5)
+        {
+            error = $"Truncated RunLocation actIndex/hasCoord: remainingBits={totalBits - cursor} (< 5).";
+            return false;
+        }
+
+        cursor += 4; // actIndex
+        hasCoord = ReadBit(buffer, cursor);
+        cursor += 1;
+
+        if (hasCoord)
+        {
+            if (totalBits - cursor < 16)
+            {
+                error = $"Truncated RunLocation with hasCoord=true: remainingBits={totalBits - cursor} (< 16).";
+                return false;
+            }
+            cursor += 16; // col (8) + row (8)
+        }
+
+        expectedEndBit = cursor;
+        return true;
+    }
+
+    private static bool ReadBit(byte[] buffer, int bitPosition)
+    {
+        int byteIndex = bitPosition >> 3;
+        int bitOffset = bitPosition & 7;
+        return ((buffer[byteIndex] >> bitOffset) & 1) != 0;
     }
 
     internal static bool IsAllowedFromClientToHost(NeowWireKind kind) =>

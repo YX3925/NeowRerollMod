@@ -126,7 +126,13 @@ public static class NeowRerollRuntime
 
     // Call in the existing Mod initializer before installing these Harmony patches.
     // Binding/config errors must be logged by that initializer; do not install on failure.
-    public static void Configure(IRerollBridge bridge, RerollUiSettings ui, MultiplayerRerollBridge? multiplayerBridge = null)
+    public static void Configure(IRerollBridge bridge, RerollUiSettings ui) =>
+        ConfigureInternal(bridge, ui, multiplayerBridge: null);
+
+    internal static void Configure(IRerollBridge bridge, RerollUiSettings ui, MultiplayerRerollBridge? multiplayerBridge) =>
+        ConfigureInternal(bridge, ui, multiplayerBridge);
+
+    private static void ConfigureInternal(IRerollBridge bridge, RerollUiSettings ui, MultiplayerRerollBridge? multiplayerBridge)
     {
         ArgumentNullException.ThrowIfNull(bridge);
         ArgumentNullException.ThrowIfNull(ui);
