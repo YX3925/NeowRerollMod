@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Neow reroll draft configuration",
+  "title": "Neow reroll configuration (schema v1)",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "seed", "rules", "ui"],
@@ -45,6 +45,13 @@
         "tolerance": { "type": "number", "exclusiveMinimum": 0 },
         "stableSamples": { "type": "integer", "minimum": 2 },
         "maxSamples": { "type": "integer", "minimum": 2 }
+      }
+    },
+    "network": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "handshakeTimeoutMs": { "type": "integer", "minimum": 1 },
+        "transactionTimeoutMs": { "type": "integer", "minimum": 1 }
       }
     }
   }

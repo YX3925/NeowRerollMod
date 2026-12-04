@@ -5,30 +5,36 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A singleplayer quality-of-life mod for **Slay the Spire 2** that lets you reroll Neow's initial blessing choices directly on the opening event screen with a single hotkey (default: `R`).
+A quality-of-life mod for **Slay the Spire 2** (v0.2.0) that lets you reroll Neow's initial blessing choices directly on the opening event screen with a single hotkey (default: `R`) in both **Singleplayer** and **Cooperative Multiplayer**.
 
 ---
 
 ## Features
 
-- **Instant Hotkey Reroll**: Press `R` during the initial Neow event (works during dialogue or once options are visible) to generate a fresh set of standard Neow options without restarting the run.
+- **Instant Hotkey Reroll (SP & Co-op MP)**: Press `R` during the opening Neow event (works during dialogue or once options are visible) to generate a fresh set of standard Neow options without restarting the run.
+- **Per-Owner Independent Multiplayer Arbitration (Scheme B)**:
+  - Each player's Neow options, reroll generation, and selection lock operate independently — Player A rerolling does not block Player B from rerolling or picking a blessing.
+  - All peers execute a Host-arbitrated two-phase protocol (`Request` → `Prepare` → `DigestAck` → `Commit` → `AppliedAck` → `Resume`) over a single custom `INetMessage` (`NeowRerollProtocolMessageV1`), verifying identical 32-byte candidate digests before committing to every simulated copy.
+  - Fail-closed safety: any digest divergence, invalid phase, publication exception, timeout, or peer disconnect during an active visit freezes interaction and disconnects cleanly instead of risking silent desync.
+- **Strict Lobby Compatibility Guard**:
+  - Automatically appends a SHA-256 compatibility marker (`NeowRerollProtocol-<64HEX>`) to `PeerVersionInfo.LocalDefault().gameplayAffectingMods` binding game build MVID, Mod DLL SHA-256, frozen gameplay config hash, and the complete `MessageTypes` wire table.
+  - Rejects mismatched clients at lobby admission (`NetError.ModMismatch`) before any custom gameplay packet is sent. UI/layout preferences (`hotkey`, `showButton`, `layout`) may differ freely per player.
 - **Deterministic & Non-Intrusive RNG**:
-  - Derives a separate per-generation seed via SHA-256 from the run seed, player slot, event visit key, and reroll generation.
-  - Temporarily swaps only the event-local `Rng` during candidate preparation and restores it immediately, leaving the main run RNG untouched.
+  - Derives a separate per-generation seed via SHA-256 from the run seed, frozen native player slot, structured event visit key, and reroll generation.
+  - Temporarily swaps only the event-local `Rng` during candidate preparation and restores both `_generatedOptions` and `Rng` immediately, leaving the main run RNG untouched and compatible with native post-room checksums.
 - **Native Game Flow Preserved**:
-  - Generates options through the game's native `GenerateInitialOptionsWrapper()` and updates both the live options list and the run-history cache with the same option instances.
-  - Never manually grants relics, modifies HP/gold, or alters native completion/history handling.
+  - Generates options through the game's native `GenerateInitialOptionsWrapper()` and updates both `_generatedOptions` and `CurrentOptions` with the exact same `EventOption` instances.
+  - Never manually grants relics, alters native checksums, or modifies save serialization.
 - **Measured Layout Reflow**:
-  - Native rerender transitions can leave the third option clipped at the bottom of the viewport. `NeowMeasuredReflow` samples actual rendered button bounds on `RenderingServer.FramePreDraw` and shifts the content container back into the visible area with a configurable bottom margin.
+  - `NeowMeasuredReflow` samples actual rendered button bounds on `RenderingServer.FramePreDraw` and shifts the content container back into the visible area so the third option is never clipped. In multiplayer, only the local owner's refresh triggers reflow.
 - **Selection Mutual Exclusion**:
-  - Prevents stale button clicks, overlapping reroll requests during layout settling, or rerolling after an option has already been submitted.
-- **Configurable**: Customize hotkey, modifier keys, reroll limit, and layout margin in `settings.json`.
+  - Synchronous pre-clear UI click tickets (`OptionButtonClicked`) plus `EventSynchronizer.ChooseLocalOption` and `HandleEventOptionChosenMessage` gates prevent stale button clicks, overlapping rerolls, and out-of-phase native choices.
 
 ---
 
 ## Installation (Prebuilt Release)
 
-1. Download `NeowRerollMod-v0.1.0.zip` from the [Releases](https://github.com/YX3925/NeowRerollMod/releases) page.
+1. Download `NeowRerollMod-v0.2.0.zip` from the [Releases](https://github.com/YX3925/NeowRerollMod/releases) page.
 2. Extract the `NeowRerollMod/` folder into your Slay the Spire 2 `mods/` directory so the layout looks like:
    ```text
    <Slay the Spire 2>/
@@ -38,7 +44,8 @@ A singleplayer quality-of-life mod for **Slay the Spire 2** that lets you reroll
            ├── mod_manifest.json
            └── settings.json
    ```
-3. Launch the game with mods enabled, start a singleplayer run, and press `R` at Neow.
+3. For cooperative multiplayer, **every player must install the exact same release package and keep identical gameplay settings** (`seed`, `rules`, `network`). Each player may independently customize `ui` and `layout`.
+4. Launch the game with mods enabled, start a new standard run, and press `R` at Neow.
 
 ---
 
@@ -69,7 +76,7 @@ A singleplayer quality-of-life mod for **Slay the Spire 2** that lets you reroll
 
 ## Configuration (`settings.json`)
 
-The mod reads `settings.json` (or falls back to `settings.example.json` / built-in defaults) from the mod directory. Full schema: [`settings.schema.json`](settings.schema.json).
+The mod reads `settings.json` (or falls back to `settings.example.json` / built-in defaults) from the mod directory. Existing v0.1.0 `settings.json` files (without `network`) remain backward compatible. Full schema: [`settings.schema.json`](settings.schema.json).
 
 ```json
 {
@@ -102,19 +109,24 @@ The mod reads `settings.json` (or falls back to `settings.example.json` / built-
     "tolerance": 0.5,
     "stableSamples": 2,
     "maxSamples": 12
+  },
+  "network": {
+    "handshakeTimeoutMs": 20000,
+    "transactionTimeoutMs": 10000
   }
 }
 ```
 
-| Field | Description |
-| --- | --- |
-| `rules.maxRerolls` | Maximum rerolls allowed per Neow encounter (`null` = unlimited). |
-| `ui.hotkey` | Godot `Key` enum name (e.g. `"R"`, `"F5"`). |
-| `ui.ctrl` / `alt` / `shift` / `meta` | Required modifier keys for the hotkey. |
-| `ui.showButton` | Optional on-screen button (`false` by default in v0.1.0; hotkey-first MVP). |
-| `layout.bottomGap` | Minimum vertical margin (in logical UI pixels) between the bottom of the last option and the visible area edge. |
-| `layout.tolerance` | Convergence tolerance in pixels for layout stability checks. |
-| `layout.stableSamples` / `maxSamples` | Required consecutive stable pre-draw frames and maximum sampling bound before failing gracefully. |
+| Field | Scope | Description |
+| --- | --- | --- |
+| `seed.domain` / `algorithmVersion` | Gameplay (must match in MP) | Seed derivation domain (exact Ordinal match) and version (`1`). |
+| `rules.maxRerolls` | Gameplay (must match in MP) | Maximum rerolls per Neow encounter (`null` = unlimited; `0` = disables MP reroll and passes through natively). |
+| `rules.allowModifierRuns` / `allowDebugOverride` | Gameplay (fixed `false`) | Must remain `false` in v0.2.0. |
+| `network.handshakeTimeoutMs` | Gameplay (must match in MP) | Monotonic clock timeout in milliseconds for opening Neow baseline handshake (default `20000`). |
+| `network.transactionTimeoutMs` | Gameplay (must match in MP) | Monotonic clock timeout in milliseconds per reroll transaction (default `10000`). |
+| `ui.hotkey` / `ctrl` / `alt` / `shift` / `meta` | Local UI | Godot `Key` enum name and required modifiers (default `R`). |
+| `ui.showButton` | Local UI | Optional on-screen button (`false` by default; hotkey-first). |
+| `layout.*` | Local UI | Geometric reflow bottom margin, tolerance, and frame sampling limits. |
 
 ---
 
@@ -122,34 +134,41 @@ The mod reads `settings.json` (or falls back to `settings.example.json` / built-
 
 ```text
 NeowRerollMod/
-├── ModEntry.cs              # [ModInitializer] entry point, config loading, Harmony setup
-├── NeowRerollPatches.cs     # Harmony patches for event lifecycle, input, refresh, and choice gate
-├── NeowInputRouter.cs       # Managed input router and per-layout UI state controller
-├── NeowMeasuredReflow.cs    # FramePreDraw geometric measurement and bottom-clipping fix
-├── LocalRerollBridge.cs     # Singleplayer IRerollBridge implementation
-├── RerollSession.cs         # UI-independent reroll state machine (Reserve → Prepare → Commit)
-├── RerollDeterminism.cs     # Versioned SHA-256 seed derivation and candidate option digest
-├── NeowNative.cs            # Startup-validated reflection bindings to native methods/fields
-├── RerollContracts.cs       # IRerollBridge interface, UI settings record, runtime holder
-├── mod_manifest.json        # Slay the Spire 2 mod manifest
-├── settings.json            # Default runtime configuration
-├── settings.example.json    # Example configuration template
-├── settings.schema.json     # JSON Schema for configuration validation
-├── NeowRerollMod.csproj     # .NET 9 project file
-├── ARCHITECTURE.md          # Technical architecture and design invariants
-├── CHANGELOG.md             # Release notes
-└── lib/.gitkeep             # Placeholder for local game assemblies
+├── ModEntry.cs                                # [ModInitializer] entry point, frozen config, SP + MP Harmony setup
+├── NeowRerollBridge.cs                        # Composite SP/MP router implementing IRerollBridge
+├── LocalRerollBridge.cs                       # Singleplayer IRerollBridge implementation
+├── RerollContracts.cs                         # IRerollBridge, RerollBlockReason, LocalChoiceTicket, runtime holder
+├── RerollSession.cs                           # UI-independent per-owner state machine (Reserve → Prepare → Commit)
+├── RerollDeterminism.cs                       # Versioned SHA-256 seed derivation, config/visit/option digests
+├── NeowNative.cs                              # Startup-validated reflection bindings (SP + MP)
+├── NeowRerollPatches.cs                       # Core observer, input, refresh, exit, and click-ticket Harmony patches
+├── NeowInputRouter.cs                         # Managed input router with async MP Resume + reflow dual gate
+├── NeowMeasuredReflow.cs                      # FramePreDraw geometric measurement and bottom-clipping fix
+├── Multiplayer/
+│   ├── NeowRerollProtocolMessageV1.cs         # Single INetMessage/IRunLocationTargetedMessage + ingress validation
+│   ├── NeowMultiplayerCompatibility.cs        # Wire-map fingerprint, protocol marker, lobby & setup roster checks
+│   ├── NeowRerollTransaction.cs               # Pure simulation-thread visit & per-owner transaction coordinator
+│   ├── MultiplayerRerollBridge.cs             # Scope lifecycle, early-packet staging, tombstones, choice arbitration
+│   └── NeowMultiplayerPatches.cs              # Independent explicit-signature multiplayer Harmony patch group
+├── mod_manifest.json                          # Slay the Spire 2 mod manifest (v0.2.0, affects_gameplay: true)
+├── settings.json                              # Default runtime configuration
+├── settings.example.json                      # Example configuration template
+├── settings.schema.json                       # JSON Schema (v1, backward-compatible optional network section)
+├── NeowRerollMod.csproj                       # .NET 9 project file
+├── ARCHITECTURE.md                            # Technical architecture, protocol spec, and design invariants
+├── CHANGELOG.md                               # Release notes
+└── lib/.gitkeep                               # Placeholder for local game assemblies
 ```
 
-For architectural rationale, state-machine transitions, and multiplayer design boundaries, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+For architectural rationale, wire protocol, and state-machine invariants, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
-## Known Limitations (v0.1.0)
+## Known Limitations (v0.2.0)
 
-- **Singleplayer only**: Requests are explicitly blocked in multiplayer sessions (`Players.Count != 1` or non-singleplayer `NetGameType`).
-- **Standard Neow encounters only**: Disabled when run modifiers are active, `DebugOption` is set, the ancient event is disallowed by hooks, or the event starts pre-finished.
-- **No save/reload persistence for reroll generation**: Saving and reloading on the Neow screen does not yet persist the reroll counter across restarts.
+- **Fresh standard opening Neow only**: Multiplayer reroll applies only to new, standard, modifier-free, `DebugOption`-free cooperative runs. Runs with Modifiers, Daily/Custom modes, or pre-finished events pass through natively without arming multiplayer reroll.
+- **No save/load recovery, reconnect, or host migration**: Loading a saved multiplayer run, rejoining mid-run, or migrating host is outside v0.2.0 scope. After a disconnect or fault, start a new run to use multiplayer reroll again.
+- **Symmetric build & gameplay settings required**: All players in a standard lobby must use compatible v0.2.0 builds and identical gameplay settings (`seed`, `rules`, `network`).
 
 ---
 

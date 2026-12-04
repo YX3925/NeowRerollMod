@@ -6,7 +6,13 @@ dist/
 # Game and third-party binaries (Proprietary STS2 assemblies)
 lib/*.dll
 lib/*.pdb
+lib/**/*.dll
+lib/**/*.pdb
 !lib/.gitkeep
+
+# Local native decompiled references (never commit)
+native_references/
+01_native_network_refs/
 
 # User / IDE specific files
 .vs/
@@ -20,4 +26,5 @@ lib/*.pdb
 # OS files
 Thumbs.db
 Desktop.ini
+desktop.ini
 .DS_Store

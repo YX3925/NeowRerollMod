@@ -14,15 +14,6 @@ using MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext;
 
 namespace NeowRerollDraft;
 
-public enum RerollBlockReason
-{
-    None, NoModel, OwnerMissing, Finished, NotLocalOwner, FeatureFaulted,
-    UnsupportedContext, SessionMissing, ChoiceAlreadySubmitted, Busy,
-    LimitReached, InitialPageChanged, LayoutNotReady, LayoutHidden,
-    InactiveRoom, OtherScreenActive, TextEntryFocused, InputAlreadyHandled,
-    SettingsUnavailable
-}
-
 internal static class NeowInputRouter
 {
     private enum ViewStage { Dialogue, Options, Refreshing, Reflowed, ChoiceSubmitted, Finished, Detached, Faulted }
@@ -63,9 +54,9 @@ internal static class NeowInputRouter
         if (Contexts.TryGetValue(layout, out var existing)) { existing.Refresh(); return; }
         Neow? model = NeowNative.GetNeow(layout);
         if (model?.Owner is null || !LocalContext.IsMe(model.Owner)) return;
-        if (NeowRerollRuntime.Bridge is not LocalRerollBridge bridge || NeowRerollRuntime.Ui is not { } settings)
+        if (NeowRerollRuntime.Bridge is not { } bridge || NeowRerollRuntime.Ui is not { } settings)
         {
-            Log.Warn("[NeowRerollMod] layout-bind rejected: local bridge/settings unavailable.");
+            Log.Warn("[NeowRerollMod] layout-bind rejected: bridge/settings unavailable.");
             return;
         }
         var context = new Context(layout, model, bridge, settings);
@@ -104,7 +95,7 @@ internal static class NeowInputRouter
             Log.Info("[NeowRerollMod] request-rejected: LayoutNotReady");
             return;
         }
-        // The request runs synchronously on this input callback's thread.
+        // The request runs synchronously on this input callback's thread (SP commits inline; MP submits request).
         // A business rejection is still handled while this event is in its eligible screen.
         if (context.TryHandleHotkey()) layout.GetViewport().SetInputAsHandled();
     }
@@ -136,13 +127,13 @@ internal static class NeowInputRouter
     {
         private readonly NAncientEventLayout _layout;
         private readonly Neow _model;
-        private readonly LocalRerollBridge _bridge;
+        private readonly IRerollBridge _bridge;
         private readonly RerollUiSettings _settings;
         private ViewStage _stage;
         private Button? _button;
         private bool _inputAliveLogged; // Diagnostic counter only, not gameplay state.
 
-        internal Context(NAncientEventLayout layout, Neow model, LocalRerollBridge bridge, RerollUiSettings settings)
+        internal Context(NAncientEventLayout layout, Neow model, IRerollBridge bridge, RerollUiSettings settings)
         {
             _layout = layout;
             _model = model;
@@ -236,16 +227,27 @@ internal static class NeowInputRouter
                 Log.Info($"[NeowRerollMod] request-rejected: {reason}");
                 return;
             }
+
+            bool isAsyncMp = _bridge.IsAsyncMultiplayerModel(_model);
             _stage = ViewStage.Refreshing;
             Refresh();
             try
             {
                 if (_bridge.TryRequest(_model))
                 {
-                    if (_stage != ViewStage.Reflowed)
-                        throw new InvalidOperationException("Native event UI did not finish the expected reroll refresh.");
-                    _stage = ViewStage.Options;
-                    Log.Info("[NeowRerollMod] reroll-complete");
+                    if (!isAsyncMp)
+                    {
+                        // Singleplayer bridge commits synchronously before returning true.
+                        if (_stage != ViewStage.Reflowed)
+                            throw new InvalidOperationException("Native event UI did not finish the expected reroll refresh.");
+                        TryCompleteRefresh();
+                    }
+                    else
+                    {
+                        // Multiplayer bridge stays in Refreshing until Commit triggers AfterNativeRefresh,
+                        // then waits for both measured reflow completion and protocol Resume (in either order).
+                        TryCompleteRefresh();
+                    }
                 }
                 else
                 {
@@ -270,12 +272,13 @@ internal static class NeowInputRouter
 
         internal void AfterNativeRefresh(EventModel model)
         {
-            if (!ReferenceEquals(model, _model) ||
+            if (_stage == ViewStage.Detached || !ReferenceEquals(model, _model) ||
                 _stage != ViewStage.Refreshing || _model.IsFinished) return;
 
             _stage = ViewStage.Reflowed;
             ReflowOptions(_layout, 0);
-            NeowMeasuredReflow.Schedule(_layout, Refresh);
+            NeowMeasuredReflow.Schedule(_layout, OnReflowSettled);
+            TryCompleteRefresh();
         }
 
         internal void ObserveDialogue()
@@ -287,23 +290,56 @@ internal static class NeowInputRouter
 
         internal void MarkChoiceSubmitted()
         {
+            if (_stage == ViewStage.Detached) return;
             _stage = ViewStage.ChoiceSubmitted;
+            Refresh();
+        }
+
+        private void OnReflowSettled()
+        {
+            if (_stage == ViewStage.Detached) return;
+            TryCompleteRefresh();
             Refresh();
         }
 
         private void OnModelChanged(EventModel _)
         {
+            if (_stage == ViewStage.Detached) return;
             if (_model.IsFinished) _stage = ViewStage.Finished;
             Refresh();
         }
 
         private void OnAvailabilityChanged(Neow model)
         {
-            if (ReferenceEquals(model, _model)) Refresh();
+            if (_stage == ViewStage.Detached || !ReferenceEquals(model, _model)) return;
+
+            RerollBlockReason block = _bridge.GetRequestBlockReason(_model);
+            if (block == RerollBlockReason.FeatureFaulted)
+                _stage = ViewStage.Faulted;
+            else if (block == RerollBlockReason.Finished)
+                _stage = ViewStage.Finished;
+            else if (block == RerollBlockReason.ChoiceAlreadySubmitted)
+                _stage = ViewStage.ChoiceSubmitted;
+            else
+                TryCompleteRefresh();
+
+            Refresh();
+        }
+
+        private void TryCompleteRefresh()
+        {
+            if (_stage != ViewStage.Reflowed) return;
+            if (!GodotObject.IsInstanceValid(_layout) || !_layout.IsInsideTree()) return;
+            if (NeowMeasuredReflow.IsPending(_layout)) return;
+            if (_bridge.IsAwaitingProtocolResume(_model)) return;
+
+            _stage = ViewStage.Options;
+            Log.Info("[NeowRerollMod] reroll-complete");
         }
 
         internal void Refresh()
         {
+            if (_stage == ViewStage.Detached) return;
             if (_button is not null && GodotObject.IsInstanceValid(_button))
                 _button.Disabled = ScreenGate() != RerollBlockReason.None || BusinessGate() != RerollBlockReason.None;
         }

@@ -2,7 +2,6 @@ using System;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Events;
-using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Nodes.Events;
@@ -74,30 +73,31 @@ internal static class LayoutExitPatch
 [HarmonyPatch(typeof(NEventRoom), nameof(NEventRoom.OptionButtonClicked), new[] { typeof(EventOption), typeof(int) })]
 internal static class EventOptionClickPatch
 {
-    private static bool Prefix(NEventRoom __instance, EventOption option, int index)
+    private static bool Prefix(NEventRoom __instance, EventOption option, int index, out LocalChoiceTicket? __state)
     {
+        __state = null;
         // The original returns early for locked options; do NOT take the selection lock first.
         if (option is null || option.IsLocked || option.IsProceed || option.Relic is null) return true;
         if (__instance.Layout is not NAncientEventLayout layout ||
             NeowNative.GetNeow(layout) is not Neow model ||
-            NeowRerollRuntime.Bridge is not LocalRerollBridge bridge) return true;
-        if (!LocalRerollBridge.IsSingleplayerContext(model)) return true;
+            NeowRerollRuntime.Bridge is not { } bridge) return true;
 
-        if (NeowMeasuredReflow.IsPending(layout)) return false;
+        if (!bridge.TryPrepareUiChoice(model, option, index, layout, out LocalChoiceTicket? ticket))
+            return false;
 
-        // Prevent old buttons from applying their old index to a newly generated page.
-        if (index < 0 || index >= model.CurrentOptions.Count ||
-            !ReferenceEquals(model.CurrentOptions[index], option))
+        if (ticket is not null)
         {
-            Log.Info($"[NeowRerollMod] stale-choice-rejected: index={index}");
-            return false;
+            __state = ticket;
+            NeowInputRouter.MarkChoiceSubmitted(layout);
         }
-        if (!bridge.TryBeginChoice(model))
-        {
-            Log.Info("[NeowRerollMod] choice-rejected: session not ready");
-            return false;
-        }
-        NeowInputRouter.MarkChoiceSubmitted(layout);
         return true;
+    }
+
+    private static void Finalizer(LocalChoiceTicket? __state, Exception? __exception)
+    {
+        if (__state is not null)
+        {
+            NeowRerollRuntime.Bridge?.FinalizeUiChoice(__state, __exception);
+        }
     }
 }

@@ -1,9 +1,10 @@
 {
   "id": "NeowRerollMod",
   "name": "Neow Reroll Mod",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "YX3925",
-  "description": "Quick reroll for Neow initial choices in Slay the Spire 2.",
+  "description": "Quick reroll for Neow initial choices in Slay the Spire 2 (Singleplayer and Cooperative Multiplayer).",
   "has_dll": true,
-  "has_pck": false
+  "has_pck": false,
+  "affects_gameplay": true
 }

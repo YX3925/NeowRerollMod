@@ -1,8 +1,10 @@
 using System;
 using System.Runtime.CompilerServices;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace NeowRerollDraft;
@@ -32,15 +34,16 @@ public sealed class LocalRerollBridge : IRerollBridge
     public void ObserveInitial(Neow model, bool isPreFinished)
     {
         if (model is null || isPreFinished) return;
+        if (!IsSingleplayerContext(model)) return;
         // Do not replace an existing session on duplicate observations
         if (_sessions.TryGetValue(model, out _)) return;
 
         try
         {
-            var session = new RerollSession(model, isPreFinished, _maxRerolls);
+            var session = new RerollSession(model, isPreFinished, _maxRerolls, strictMultiplayer: false);
             _sessions.Add(model, session);
             Log.Info($"[NeowRerollMod] session-ready: owner={model.Owner?.NetId}, options={model.CurrentOptions.Count}");
-            AvailabilityChanged?.Invoke(model);
+            SafeRaiseAvailabilityChanged(model);
         }
         catch (Exception ex)
         {
@@ -56,7 +59,7 @@ public sealed class LocalRerollBridge : IRerollBridge
             try
             {
                 session.ObserveNativeState();
-                AvailabilityChanged?.Invoke(model);
+                SafeRaiseAvailabilityChanged(model);
             }
             catch (Exception ex)
             {
@@ -73,7 +76,7 @@ public sealed class LocalRerollBridge : IRerollBridge
             try
             {
                 session.Finish();
-                AvailabilityChanged?.Invoke(model);
+                SafeRaiseAvailabilityChanged(model);
             }
             catch (Exception ex)
             {
@@ -83,6 +86,10 @@ public sealed class LocalRerollBridge : IRerollBridge
     }
 
     public bool CanRequest(Neow model) => GetRequestBlockReason(model) == RerollBlockReason.None;
+
+    public bool IsAwaitingProtocolResume(Neow model) => false;
+
+    public bool IsAsyncMultiplayerModel(Neow model) => false;
 
     public RerollBlockReason GetRequestBlockReason(Neow? model)
     {
@@ -97,7 +104,8 @@ public sealed class LocalRerollBridge : IRerollBridge
         if (session.Phase == RerollPhase.Finished) return RerollBlockReason.Finished;
         if (session.Phase == RerollPhase.Faulted) return RerollBlockReason.FeatureFaulted;
         if (session.Phase != RerollPhase.Ready) return RerollBlockReason.Busy;
-        if (_maxRerolls.HasValue && session.Generation >= _maxRerolls.Value)
+        if (session.Generation == ulong.MaxValue ||
+            (_maxRerolls.HasValue && session.Generation >= _maxRerolls.Value))
             return RerollBlockReason.LimitReached;
         return session.CanReserve ? RerollBlockReason.None : RerollBlockReason.InitialPageChanged;
     }
@@ -131,13 +139,60 @@ public sealed class LocalRerollBridge : IRerollBridge
             session.Commit(nextGeneration, digest);
             Log.Info($"[NeowRerollMod] reroll-committed: generation={nextGeneration}, digest={digest}");
 
-            AvailabilityChanged?.Invoke(model);
+            SafeRaiseAvailabilityChanged(model);
             return true;
         }
         catch (Exception ex)
         {
             NotifyFault(model, ex);
             return false;
+        }
+    }
+
+    public bool TryPrepareUiChoice(
+        Neow model,
+        EventOption option,
+        int index,
+        NAncientEventLayout layout,
+        out LocalChoiceTicket? ticket)
+    {
+        ticket = null;
+        if (model is null || !IsSingleplayerContext(model))
+            return true;
+
+        if (NeowMeasuredReflow.IsPending(layout))
+            return false;
+
+        // Prevent old buttons from applying their old index to a newly generated page.
+        if (index < 0 || index >= model.CurrentOptions.Count ||
+            !ReferenceEquals(model.CurrentOptions[index], option))
+        {
+            Log.Info($"[NeowRerollMod] stale-choice-rejected: index={index}");
+            return false;
+        }
+
+        if (!_sessions.TryGetValue(model, out var session))
+            return true;
+
+        ulong lockedGen = session.Generation;
+        if (!session.TryBeginChoice(lockedGen))
+        {
+            Log.Info("[NeowRerollMod] choice-rejected: session not ready");
+            return false;
+        }
+
+        ticket = new LocalChoiceTicket(null, model, lockedGen, option, index, isMultiplayer: false)
+        {
+            Consumed = true
+        };
+        return true;
+    }
+
+    public void FinalizeUiChoice(LocalChoiceTicket? ticket, Exception? nativeException)
+    {
+        if (ticket is not null && nativeException is not null)
+        {
+            NotifyFault(ticket.Model, nativeException);
         }
     }
 
@@ -157,18 +212,15 @@ public sealed class LocalRerollBridge : IRerollBridge
         if (model is not null)
         {
             _faulted.AddOrUpdate(model, new object());
-        }
-        Log.Error($"[NeowRerollMod] Reroll fault on Neow (Owner: {model?.Owner?.NetId}): {exception}");
-        try
-        {
-            if (model is not null)
+            if (_sessions.TryGetValue(model, out var session))
             {
-                AvailabilityChanged?.Invoke(model);
+                session.ForceFault();
             }
         }
-        catch
+        Log.Error($"[NeowRerollMod] Reroll fault on Neow (Owner: {model?.Owner?.NetId}): {exception}");
+        if (model is not null)
         {
-            // Fault notifications must never throw
+            SafeRaiseAvailabilityChanged(model);
         }
     }
 
@@ -186,5 +238,17 @@ public sealed class LocalRerollBridge : IRerollBridge
         int floor = model.Owner?.RunState?.TotalFloor ?? 0;
         string entry = model.Id.Entry ?? "NEOW";
         return $"act_{actIndex}_floor_{floor}_{entry}";
+    }
+
+    private void SafeRaiseAvailabilityChanged(Neow model)
+    {
+        try
+        {
+            AvailabilityChanged?.Invoke(model);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[NeowRerollMod] AvailabilityChanged subscriber threw on SP bridge: {ex}");
+        }
     }
 }

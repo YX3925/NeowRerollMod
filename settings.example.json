@@ -28,5 +28,9 @@
     "tolerance": 0.5,
     "stableSamples": 2,
     "maxSamples": 12
+  },
+  "network": {
+    "handshakeTimeoutMs": 20000,
+    "transactionTimeoutMs": 10000
   }
 }

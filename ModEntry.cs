@@ -25,24 +25,40 @@ public static class ModEntry
 
         try
         {
-            Log.Info("[NeowRerollMod] Initializing Neow Reroll Mod (MVP Singleplayer)...");
+            Log.Info("[NeowRerollMod] Initializing Neow Reroll Mod v0.2.0 (Singleplayer + Cooperative Multiplayer)...");
 
-            // 1. Read and parse settings
+            // 1. Read and parse settings once; freeze multiplayer gameplay configuration snapshot.
             ModConfig config = LoadSettings();
 
             // 2. Build UI settings (default showButton = false, hotkey = R)
             RerollUiSettings uiSettings = BuildUiSettings(config.Ui);
 
-            // 3. Instantiate LocalRerollBridge
+            // 3. Freeze gameplay configuration (preserve exact Ordinal seedDomain for multiplayer hashing)
             string seedDomain = config.Seed?.Domain ?? "NeowRerollDraft/standard-options";
             int algorithmVersion = config.Seed?.AlgorithmVersion ?? 1;
             ulong? maxRerolls = config.Rules?.MaxRerolls;
+            bool allowModifierRuns = config.Rules?.AllowModifierRuns ?? false;
+            bool allowDebugOverride = config.Rules?.AllowDebugOverride ?? false;
+            int handshakeTimeoutMs = config.Network?.HandshakeTimeoutMs ?? NeowMultiplayerCompatibility.DefaultHandshakeTimeoutMs;
+            int transactionTimeoutMs = config.Network?.TransactionTimeoutMs ?? NeowMultiplayerCompatibility.DefaultTransactionTimeoutMs;
 
-            var bridge = new LocalRerollBridge(seedDomain, algorithmVersion, maxRerolls);
+            NeowMultiplayerCompatibility.FreezeConfig(
+                seedDomain,
+                algorithmVersion,
+                maxRerolls,
+                allowModifierRuns,
+                allowDebugOverride,
+                handshakeTimeoutMs,
+                transactionTimeoutMs);
 
-            // 4. Bind bridge and UI settings to NeowRerollRuntime (performs NeowNative.Validate())
+            // 4. Instantiate LocalRerollBridge (SP), MultiplayerRerollBridge (MP), and composite router
+            var localBridge = new LocalRerollBridge(seedDomain, algorithmVersion, maxRerolls);
+            var multiplayerBridge = new MultiplayerRerollBridge();
+            var compositeBridge = new NeowRerollBridge(localBridge, multiplayerBridge);
+
+            // 5. Bind bridge and UI settings to NeowRerollRuntime (performs NeowNative.Validate())
             NeowInputRouter.ValidateBindings();
-            NeowRerollRuntime.Configure(bridge, uiSettings);
+            NeowRerollRuntime.Configure(compositeBridge, uiSettings, multiplayerBridge);
 
             var layoutCfg = config.Layout ?? new LayoutConfig();
             NeowMeasuredReflow.Configure(new NeowReflowSettings(
@@ -51,13 +67,26 @@ public static class ModEntry
                 layoutCfg.StableSamples,
                 layoutCfg.MaxSamples));
 
-            // 5. Mount Harmony patches
+            // 6. Mount core / singleplayer Harmony patch group ([HarmonyPatch] types only)
             var harmony = new Harmony(HarmonyId);
             harmony.PatchAll(Assembly.GetExecutingAssembly());
             NeowInputRouter.LogStartup(harmony);
 
+            // 7. Independently mount multiplayer Harmony patch group.
+            // If MP signature validation or patching fails, SP remains completely functional and MP advertises unavailable.
+            try
+            {
+                var mpHarmony = new Harmony(NeowMultiplayerPatches.MultiplayerHarmonyId);
+                NeowMultiplayerPatches.Install(mpHarmony);
+            }
+            catch (Exception mpEx)
+            {
+                NeowMultiplayerCompatibility.SetMultiplayerPatchesState(installed: false, error: mpEx.Message);
+                Log.Error($"[NeowRerollMod] Multiplayer patch initialization failed; singleplayer mode remains active: {mpEx}");
+            }
+
             _initialized = true;
-            Log.Info("[NeowRerollMod] Neow Reroll Mod successfully initialized and Harmony patches applied.");
+            Log.Info($"[NeowRerollMod] Neow Reroll Mod v0.2.0 initialized (mpPatches={NeowMultiplayerCompatibility.IsMpPatchesInstalled}).");
         }
         catch (Exception ex)
         {
@@ -117,7 +146,7 @@ public static class ModEntry
             }
         }
 
-        Log.Info("[NeowRerollMod] No external configuration file found. Using default MVP settings.");
+        Log.Info("[NeowRerollMod] No external configuration file found. Using default settings.");
         return new ModConfig();
     }
 
@@ -148,7 +177,7 @@ public static class ModEntry
             Alt = ui.Alt,
             Shift = ui.Shift,
             Meta = ui.Meta,
-            // Constraint: 首版默认禁用屏幕按钮（showButton = false），只启用键盘快捷键（默认 R 键）
+            // Constraint: 默认禁用屏幕按钮（showButton = false），优先使用键盘快捷键（默认 R 键）
             ShowButton = ui.ShowButton,
             ButtonText = !string.IsNullOrWhiteSpace(ui.ButtonText) ? ui.ButtonText : "刷新涅奥选项",
             ButtonAnchor = anchor,
@@ -167,6 +196,13 @@ public sealed class ModConfig
     public RulesConfig? Rules { get; set; } = new();
     public UiConfig? Ui { get; set; } = new();
     public LayoutConfig Layout { get; set; } = new();
+    public NetworkConfig? Network { get; set; }
+}
+
+public sealed class NetworkConfig
+{
+    public int HandshakeTimeoutMs { get; set; } = NeowMultiplayerCompatibility.DefaultHandshakeTimeoutMs;
+    public int TransactionTimeoutMs { get; set; } = NeowMultiplayerCompatibility.DefaultTransactionTimeoutMs;
 }
 
 public sealed class LayoutConfig
