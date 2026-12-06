@@ -4,9 +4,11 @@ using System.Reflection;
 using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
@@ -24,11 +26,11 @@ namespace NeowRerollDraft;
 internal static class NeowMultiplayerPatches
 {
     // Minimal capability gate installed independently of full MP runtime patches so
-    // PeerVersionInfo.LocalDefault() still emits NeowRerollProtocol-unavailable and standard MP
-    // launches fail closed even if MP runtime patching fails and rolls back.
+    // PeerVersionInfo.LocalDefault() still emits NeowRerollProtocol-unavailable, handshakes fail closed,
+    // and standard MP launches fail closed even if MP runtime patching fails and rolls back.
     internal const string CapabilityGateHarmonyId = "NeowRerollMod.CapabilityGate";
     internal const string MultiplayerHarmonyId = "NeowRerollMod.Multiplayer";
-    internal const int ExpectedCapabilityGatePatchCount = 5;
+    internal const int ExpectedCapabilityGatePatchCount = 9;
 
     internal static bool IsCapabilityGateComplete { get; private set; }
     internal static string? CapabilityGateError { get; private set; }
@@ -81,6 +83,34 @@ internal static class NeowMultiplayerPatches
             installedCount++;
         else
             failedTargets.Add("RunManager.SetUpNewMultiplayer");
+
+        if (TryPatchGate(capHarmony, gate.HandshakeManagerTryReadHandshakeMessage,
+            "HandshakeManager.TryReadHandshakeMessage",
+            postfix: Method(nameof(HandshakeManagerTryReadHandshakeMessagePostfix))))
+            installedCount++;
+        else
+            failedTargets.Add("HandshakeManager.TryReadHandshakeMessage");
+
+        if (TryPatchGate(capHarmony, gate.NetClientHandshakeSucceeded,
+            "NetClientGameService.HandshakeSucceeded",
+            prefix: Method(nameof(NetClientHandshakeSucceededPrefix))))
+            installedCount++;
+        else
+            failedTargets.Add("NetClientGameService.HandshakeSucceeded");
+
+        if (TryPatchGate(capHarmony, gate.NetClientOnConnectedToHost,
+            "NetClientGameService.OnConnectedToHost",
+            prefix: Method(nameof(NetClientOnConnectedToHostPrefix))))
+            installedCount++;
+        else
+            failedTargets.Add("NetClientGameService.OnConnectedToHost");
+
+        if (TryPatchGate(capHarmony, gate.NetClientOnDisconnectedFromHost,
+            "NetClientGameService.OnDisconnectedFromHost",
+            prefix: Method(nameof(NetClientOnDisconnectedFromHostPrefix))))
+            installedCount++;
+        else
+            failedTargets.Add("NetClientGameService.OnDisconnectedFromHost");
 
         if (installedCount == ExpectedCapabilityGatePatchCount && failedTargets.Count == 0)
         {
@@ -240,44 +270,163 @@ internal static class NeowMultiplayerPatches
         }
     }
 
+    private static void HandshakeManagerTryReadHandshakeMessagePostfix(ulong __0, ref HandshakeResult __result)
+    {
+        if (__result.status != HandshakeStatus.Success)
+            return;
+
+        try
+        {
+            if (!__result.remoteVersionInfo.HasValue || __result.extraInfo is null)
+            {
+                Log.Error($"[NeowRerollMod] handshake-incompatible: missing remoteVersionInfo or extraInfo for peer={__0}; forcing ModMismatch.");
+                __result = new HandshakeResult(HandshakeStatus.ModMismatch);
+                return;
+            }
+
+            PeerVersionInfo localInfo = __result.extraInfo.localInfo;
+            PeerVersionInfo remoteInfo = __result.remoteVersionInfo.Value;
+            if (NeowMultiplayerCompatibility.ValidateRemotePeerVersionInfo(
+                    localInfo, remoteInfo, out PeerCompatibilityFailureKind failureKind, out string reason))
+            {
+                Log.Info($"[NeowRerollMod] handshake-compatible: peer={__0}");
+                return;
+            }
+
+            HandshakeStatus mappedStatus = failureKind == PeerCompatibilityFailureKind.VersionMismatch
+                ? HandshakeStatus.VersionMismatch
+                : HandshakeStatus.ModMismatch;
+            Log.Warn($"[NeowRerollMod] handshake-incompatible: rejecting peer={__0} ({reason}); status={mappedStatus}.");
+            __result = new HandshakeResult(mappedStatus, remoteInfo, __result.extraInfo);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[NeowRerollMod] HandshakeManager.TryReadHandshakeMessage postfix failed for peer={__0}: {ex}");
+            __result = new HandshakeResult(HandshakeStatus.ModMismatch);
+        }
+    }
+
+    private static bool NetClientHandshakeSucceededPrefix(
+        NetClientGameService __instance,
+        ulong __0,
+        PeerVersionInfo __1)
+    {
+        if (__instance.NetClient is not { } transport || __0 == 0UL || transport.HostNetId != __0)
+        {
+            NeowMultiplayerCompatibility.ClearClientHostHandshake(__instance);
+            Log.Warn($"[NeowRerollMod] client-handshake-rejected: invalid transport/host identity peer={__0}, transportHost={__instance.NetClient?.HostNetId}.");
+            InvokeClientHandshakeFailed(__instance, __0, __1, ConnectionFailureReason.ModMismatch);
+            return false;
+        }
+
+        try
+        {
+            if (NeowMultiplayerCompatibility.ValidateRemotePeerVersionInfo(
+                    __instance.LocalVersion, __1, out PeerCompatibilityFailureKind failureKind, out string reason))
+            {
+                NeowMultiplayerCompatibility.RecordClientHostHandshake(__instance, transport, __0, __1);
+                Log.Info($"[NeowRerollMod] client-handshake-compatible: host={__0}");
+                return true;
+            }
+
+            NeowMultiplayerCompatibility.ClearClientHostHandshake(__instance);
+            ConnectionFailureReason failureReason = failureKind == PeerCompatibilityFailureKind.VersionMismatch
+                ? ConnectionFailureReason.VersionMismatch
+                : ConnectionFailureReason.ModMismatch;
+            Log.Warn($"[NeowRerollMod] client-handshake-rejected: host={__0} ({reason}); reason={failureReason}.");
+            InvokeClientHandshakeFailed(__instance, __0, __1, failureReason);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            NeowMultiplayerCompatibility.ClearClientHostHandshake(__instance);
+            Log.Error($"[NeowRerollMod] NetClientGameService.HandshakeSucceeded prefix failed for host={__0}: {ex}");
+            InvokeClientHandshakeFailed(__instance, __0, __1, ConnectionFailureReason.ModMismatch);
+            return false;
+        }
+    }
+
+    private static void InvokeClientHandshakeFailed(
+        NetClientGameService service,
+        ulong hostNetId,
+        PeerVersionInfo remoteInfo,
+        ConnectionFailureReason reason)
+    {
+        var extraInfo = new ConnectionFailureExtraInfo
+        {
+            localInfo = service.LocalVersion,
+            remoteInfo = remoteInfo,
+            localIsHost = false
+        };
+        try
+        {
+            service.HandshakeFailed(hostNetId, new NetErrorInfo(reason, extraInfo));
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[NeowRerollMod] NetClientGameService.HandshakeFailed invocation failed for host={hostNetId}: {ex.Message}");
+        }
+    }
+
+    private static void NetClientOnConnectedToHostPrefix(NetClientGameService __instance)
+    {
+        NeowMultiplayerCompatibility.ClearClientHostHandshake(__instance);
+    }
+
+    private static void NetClientOnDisconnectedFromHostPrefix(NetClientGameService __instance)
+    {
+        NeowMultiplayerCompatibility.ClearClientHostHandshake(__instance);
+    }
+
     private static bool StartRunLobbyHandleJoinRequestPrefix(
         StartRunLobby __instance,
-        ClientLobbyJoinRequestMessage __0,
         ulong __1)
     {
-        if (__instance.NetService.Type != NetGameType.Host)
+        if (__instance is null || __instance.NetService is null || __instance.NetService.Type != NetGameType.Host)
             return true;
 
-        // Enforce compatibility strictly on Host standard lobbies.
-        if (__instance.GameMode != GameMode.Standard)
+        // Enforce compatibility strictly on Host standard, non-custom, modifier-free lobbies.
+        if (!NeowMultiplayerCompatibility.IsStandardLobbyCandidate(__instance))
             return true;
 
-        PeerVersionInfo local = PeerVersionInfo.LocalDefault();
-        if (NeowMultiplayerCompatibility.ValidateRemotePeerVersionInfo(local, __0.versionInfo, out string reason))
+        if (__instance.NetService is not INetHostGameService hostService)
+        {
+            Log.Error($"[NeowRerollMod] lobby-incompatible: rejecting join request from peer={__1} (INetHostGameService unavailable).");
+            return false;
+        }
+
+        if (!hostService.IsConnected)
+        {
+            Log.Warn($"[NeowRerollMod] lobby-incompatible: rejecting join request from peer={__1} (host service not connected).");
+            return false;
+        }
+
+        PeerVersionInfo? remoteVersion = hostService.GetVersionInfoForPeer(__1);
+        if (remoteVersion.HasValue &&
+            NeowMultiplayerCompatibility.ValidateRemotePeerVersionInfo(
+                hostService.LocalVersion, remoteVersion.Value, out _, out string reason))
         {
             Log.Info($"[NeowRerollMod] lobby-preflight: join-request-compatible peer={__1}");
             return true;
         }
 
-        Log.Warn($"[NeowRerollMod] lobby-incompatible: rejecting join request from peer={__1} ({reason}); disconnecting with ModMismatch.");
-        if (__instance.NetService is INetHostGameService hostService)
-        {
-            try { hostService.DisconnectClient(__1, NetError.ModMismatch); }
-            catch (Exception ex) { Log.Error($"[NeowRerollMod] DisconnectClient failed for peer={__1}: {ex.Message}"); }
-        }
+        string rejectReason = remoteVersion.HasValue ? reason : "peer-version-missing";
+        Log.Warn($"[NeowRerollMod] lobby-incompatible: rejecting join request from peer={__1} ({rejectReason}); disconnecting with ModMismatch.");
+        try { hostService.DisconnectClient(__1, NetError.ModMismatch); }
+        catch (Exception ex) { Log.Error($"[NeowRerollMod] DisconnectClient failed for peer={__1}: {ex.Message}"); }
         return false;
     }
 
     private static bool StartRunLobbyBeginRunForAllPlayersPrefix(
         StartRunLobby __instance,
         string __0,
-        List<ModifierModel> __1)
+        List<ModifierModel>? __1)
     {
-        if (__instance.NetService.Type != NetGameType.Host)
+        if (__instance is null || __instance.NetService is null || __instance.NetService.Type != NetGameType.Host)
             return true;
 
-        // Only enforce compatibility gate on standard, modifier-free multiplayer launches.
-        if (__instance.GameMode != GameMode.Standard || (__1 is not null && __1.Count != 0))
+        // Only enforce compatibility gate on standard, non-custom, modifier-free multiplayer launches.
+        if (!NeowMultiplayerCompatibility.IsStandardLobbyCandidate(__instance) || (__1 is not null && __1.Count != 0))
             return true;
 
         if (NeowMultiplayerCompatibility.ValidateLobbyRoster(__instance, out string reason))
@@ -294,34 +443,29 @@ internal static class NeowMultiplayerPatches
     // when standard modifier-free multiplayer compatibility fails (including MP patches unavailable).
     // NCharacterSelectScreen.StartNewMultiplayerRun catches the faulted task, calls CleanUpLobby, and returns to main menu.
     private static bool NGameStartNewMultiplayerRunPrefix(
-        StartRunLobby __0,
-        IReadOnlyList<ModifierModel>? __3,
+        List<Player>? __0,
+        StartRunLobby? __1,
+        IReadOnlyList<ModifierModel>? __4,
         ref Task<RunState> __result)
     {
-        if (__0 is null)
+        if (__1 is null || __1.NetService is null || !NeowMultiplayerCompatibility.IsRealMultiplayerService(__1.NetService))
             return true;
 
-        NetGameType netType = __0.NetService.Type;
-        if (netType is not (NetGameType.Host or NetGameType.Client))
+        // Non-standard, custom, or modifier runs pass through natively.
+        if (!NeowMultiplayerCompatibility.IsStandardLobbyCandidate(__1) || (__4 is not null && __4.Count != 0))
             return true;
 
-        // Non-standard or modifier runs pass through natively.
-        if (__0.GameMode != GameMode.Standard ||
-            __0.Modifiers.Count != 0 ||
-            (__3 is not null && __3.Count != 0) ||
-            __0.Players.Count <= 1)
+        if (NeowMultiplayerCompatibility.ValidateLobbyRoster(__1, out string reason) &&
+            NeowMultiplayerCompatibility.ValidatePlayersMatchLobby(__1, __0, out reason))
         {
             return true;
         }
 
-        if (NeowMultiplayerCompatibility.ValidateLobbyRoster(__0, out string reason))
-            return true;
-
         Log.Error($"[NeowRerollMod] lobby-incompatible: aborting NGame.StartNewMultiplayerRun before run setup ({reason}).");
         try
         {
-            if (__0.NetService.IsConnected)
-                __0.NetService.Disconnect(NetError.ModMismatch);
+            if (__1.NetService.IsConnected)
+                __1.NetService.Disconnect(NetError.ModMismatch);
         }
         catch (Exception ex)
         {
@@ -347,11 +491,9 @@ internal static class NeowMultiplayerPatches
 
         // Defense in depth if capability gate is installed without MultiplayerBridge configured.
         if (__0 is not null && __1 is not null &&
-            __1.NetService.Type is (NetGameType.Host or NetGameType.Client) &&
-            __1.GameMode == GameMode.Standard &&
-            __1.Modifiers.Count == 0 &&
-            __0.Modifiers.Count == 0 &&
-            __0.Players.Count > 1 &&
+            NeowMultiplayerCompatibility.IsRealMultiplayerService(__1.NetService) &&
+            NeowMultiplayerCompatibility.IsStandardLobbyCandidate(__1) &&
+            NeowMultiplayerCompatibility.IsStandardRunStateCandidate(__0) &&
             !NeowMultiplayerCompatibility.ValidateRunSetupRoster(__1, __0, out string reason))
         {
             Log.Error($"[NeowRerollMod] lobby-incompatible: SetUpNewMultiplayer rejected standard candidate without MP bridge ({reason}); aborting run startup.");
@@ -375,6 +517,13 @@ internal static class NeowMultiplayerPatches
     private static void RunManagerCleanUpPrefix(RunManager __instance, bool __0)
     {
         NeowRerollRuntime.MultiplayerBridge?.OnRunManagerCleanUp(__instance);
+
+        if (__instance is not null &&
+            __instance.IsInProgress &&
+            __instance.NetService is INetClientGameService clientService)
+        {
+            NeowMultiplayerCompatibility.ClearClientHostHandshake(clientService);
+        }
     }
 
     private static void EventSynchronizerCtorPostfix(
@@ -463,6 +612,7 @@ internal static class NeowMultiplayerPatches
 
     private static bool NetHostOnPacketReceivedPrefix(
         NetHostGameService __instance,
+        HandshakeManager? ____handshakeManager,
         ulong __0,
         byte[] __1,
         NetTransferMode __2,
@@ -475,11 +625,20 @@ internal static class NeowMultiplayerPatches
             return true;
 
         byte msgId = __1[0];
+        if (msgId != snap!.ProtocolMessageId &&
+            msgId != snap.JoinRequestMessageId &&
+            msgId != snap.OptionIndexChosenMessageId)
+        {
+            return true;
+        }
+
+        if (____handshakeManager is not null && ____handshakeManager.IsHandshaking(__0))
+            return true;
 
         try
         {
             // 1. Custom Neow protocol packet: intercept even truncated (< 9B) frames before native decode.
-            if (msgId == snap!.ProtocolMessageId)
+            if (msgId == snap.ProtocolMessageId)
             {
                 if (!NeowRerollProtocolMessageV1.TryInspectIngressPacket(
                         __1, out ulong embeddedSender, out NeowWireKind kind, out _, out string? err))
@@ -569,6 +728,7 @@ internal static class NeowMultiplayerPatches
 
     private static bool NetClientOnPacketReceivedPrefix(
         NetClientGameService __instance,
+        HandshakeManager? ____handshakeManager,
         ulong __0,
         byte[] __1,
         NetTransferMode __2,
@@ -583,6 +743,13 @@ internal static class NeowMultiplayerPatches
         // Only inspect our own protocol message on client; native OptionIndexChosenMessage preserves Host relay semantics.
         if (__1[0] != snap!.ProtocolMessageId)
             return true;
+
+        if (__instance.NetClient is { } netClient &&
+            ____handshakeManager is not null &&
+            ____handshakeManager.IsHandshaking(netClient.HostNetId))
+        {
+            return true;
+        }
 
         try
         {

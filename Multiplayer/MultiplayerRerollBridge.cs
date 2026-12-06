@@ -385,15 +385,17 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         if (!IsOnMainThread() || state is null || lobby is null)
             return;
 
-        NetGameType netType = lobby.NetService.Type;
-        if (netType is not (NetGameType.Host or NetGameType.Client))
+        if (!NeowMultiplayerCompatibility.IsRealMultiplayerService(lobby.NetService))
             return;
 
-        // Only fresh, standard, modifier-free multiplayer runs are candidates.
-        if (lobby.GameMode != GameMode.Standard || lobby.Modifiers.Count != 0 ||
-            state.Modifiers.Count != 0 || state.Players.Count <= 1)
+        NetGameType netType = lobby.NetService.Type;
+
+        // Only fresh, standard, non-custom, modifier-free multiplayer runs are candidates.
+        if (!NeowMultiplayerCompatibility.IsStandardLobbyCandidate(lobby) ||
+            !NeowMultiplayerCompatibility.IsStandardRunStateCandidate(state))
         {
-            Log.Info($"[NeowRerollMod] lobby-preflight: non-candidate run (mode={lobby.GameMode}, " +
+            Log.Info($"[NeowRerollMod] lobby-preflight: non-candidate run (lobbyMode={lobby.GameMode}, " +
+                     $"lobbyCustom={lobby.IsCustom}, stateMode={state.GameMode}, stateCustom={state.IsCustomGame}, " +
                      $"lobbyMods={lobby.Modifiers.Count}, stateMods={state.Modifiers.Count}, players={state.Players.Count}); native passthrough.");
             return;
         }
@@ -443,7 +445,9 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
         {
             hostNetId = isHost
                 ? lobby.NetService.NetId
-                : ((NetClientGameService)lobby.NetService).HostNetId;
+                : (lobby.NetService is INetClientGameService clientSvc && clientSvc.NetClient is { } clientTransport
+                    ? clientTransport.HostNetId
+                    : ((NetClientGameService)lobby.NetService).HostNetId);
         }
         catch (Exception ex)
         {
@@ -627,7 +631,7 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             !isPrefinished &&
             debugOnStart is null &&
             scope.RunState.CurrentActIndex == 0 &&
-            scope.RunState.Modifiers.Count == 0;
+            NeowMultiplayerCompatibility.IsStandardRunStateCandidate(scope.RunState);
 
         if (!isEligibleOpeningNeow)
         {
@@ -635,7 +639,8 @@ internal sealed class MultiplayerRerollBridge : IRerollBridge
             scope.TrackedLocalNeow = null;
             Log.Info($"[NeowRerollMod] opening-event-ineligible: event={canonicalEvent?.Id.Entry}, " +
                      $"shared={canonicalEvent?.IsShared}, prefinished={isPrefinished}, debug={debugOnStart is not null}, " +
-                     $"act={scope.RunState.CurrentActIndex}, mods={scope.RunState.Modifiers.Count}");
+                     $"act={scope.RunState.CurrentActIndex}, mode={scope.RunState.GameMode}, " +
+                     $"custom={scope.RunState.IsCustomGame}, mods={scope.RunState.Modifiers.Count}");
             return;
         }
 

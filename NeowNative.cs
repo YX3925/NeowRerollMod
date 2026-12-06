@@ -3,12 +3,16 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading.Tasks;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
@@ -24,12 +28,28 @@ namespace NeowRerollDraft;
 
 internal static class NeowNative
 {
+    private static readonly Type[] StartNewMultiplayerRunParams =
+    {
+        typeof(List<Player>),
+        typeof(StartRunLobby),
+        typeof(bool),
+        typeof(IReadOnlyList<ActModel>),
+        typeof(IReadOnlyList<ModifierModel>),
+        typeof(string),
+        typeof(int),
+        typeof(DateTimeOffset?)
+    };
+
     internal sealed record CapabilityGateBindings(
         MethodInfo? PeerVersionInfoLocalDefault,
         MethodInfo? StartRunLobbyHandleJoinRequest,
         MethodInfo? StartRunLobbyBeginRunForAllPlayers,
         MethodInfo? NGameStartNewMultiplayerRun,
-        MethodInfo? RunManagerSetUpNewMultiplayer);
+        MethodInfo? RunManagerSetUpNewMultiplayer,
+        MethodInfo? HandshakeManagerTryReadHandshakeMessage,
+        MethodInfo? NetClientHandshakeSucceeded,
+        MethodInfo? NetClientOnConnectedToHost,
+        MethodInfo? NetClientOnDisconnectedFromHost);
 
     internal sealed record MultiplayerBindings(
         MethodInfo MessageTypesInitialize,
@@ -38,6 +58,13 @@ internal static class NeowNative
         MethodInfo StartRunLobbyBeginRunForAllPlayers,
         MethodInfo NGameStartNewMultiplayerRun,
         MethodInfo RunManagerSetUpNewMultiplayer,
+        MethodInfo HandshakeManagerTryReadHandshakeMessage,
+        MethodInfo NetClientHandshakeSucceeded,
+        MethodInfo NetClientOnConnectedToHost,
+        MethodInfo NetClientOnDisconnectedFromHost,
+        FieldInfo NetHostHandshakeManagerField,
+        FieldInfo NetClientHandshakeManagerField,
+        MethodInfo HandshakeManagerIsHandshaking,
         MethodInfo RunManagerCleanUp,
         ConstructorInfo EventSynchronizerCtor,
         MethodInfo EventSynchronizerBeginEvent,
@@ -82,24 +109,41 @@ internal static class NeowNative
     internal static CapabilityGateBindings TryResolveCapabilityGate()
     {
         return new CapabilityGateBindings(
-            PeerVersionInfoLocalDefault: AccessTools.DeclaredMethod(
-                typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault), Type.EmptyTypes),
-            StartRunLobbyHandleJoinRequest: AccessTools.DeclaredMethod(
+            PeerVersionInfoLocalDefault: TryResolveMethod(
+                typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault),
+                typeof(PeerVersionInfo), expectStatic: true, Type.EmptyTypes),
+            StartRunLobbyHandleJoinRequest: TryResolveMethod(
                 typeof(StartRunLobby), "HandleClientLobbyJoinRequestMessage",
-                new[] { typeof(ClientLobbyJoinRequestMessage), typeof(ulong) }),
-            StartRunLobbyBeginRunForAllPlayers: AccessTools.DeclaredMethod(
+                typeof(void), expectStatic: false,
+                typeof(ClientLobbyJoinRequestMessage), typeof(ulong)),
+            StartRunLobbyBeginRunForAllPlayers: TryResolveMethod(
                 typeof(StartRunLobby), "BeginRunForAllPlayers",
-                new[] { typeof(string), typeof(List<ModifierModel>) }),
-            NGameStartNewMultiplayerRun: AccessTools.DeclaredMethod(
+                typeof(void), expectStatic: false,
+                typeof(string), typeof(List<ModifierModel>)),
+            NGameStartNewMultiplayerRun: TryResolveMethod(
                 typeof(NGame), nameof(NGame.StartNewMultiplayerRun),
-                new[]
-                {
-                    typeof(StartRunLobby), typeof(bool), typeof(IReadOnlyList<ActModel>),
-                    typeof(IReadOnlyList<ModifierModel>), typeof(string), typeof(int), typeof(DateTimeOffset?)
-                }),
-            RunManagerSetUpNewMultiplayer: AccessTools.DeclaredMethod(
+                typeof(Task<RunState>), expectStatic: false,
+                StartNewMultiplayerRunParams),
+            RunManagerSetUpNewMultiplayer: TryResolveMethod(
                 typeof(RunManager), nameof(RunManager.SetUpNewMultiplayer),
-                new[] { typeof(RunState), typeof(StartRunLobby), typeof(bool), typeof(DateTimeOffset?) }));
+                typeof(void), expectStatic: false,
+                typeof(RunState), typeof(StartRunLobby), typeof(bool), typeof(DateTimeOffset?)),
+            HandshakeManagerTryReadHandshakeMessage: TryResolveMethod(
+                typeof(HandshakeManager), "TryReadHandshakeMessage",
+                typeof(HandshakeResult), expectStatic: false,
+                typeof(ulong), typeof(PacketReader)),
+            NetClientHandshakeSucceeded: TryResolveMethod(
+                typeof(NetClientGameService), nameof(NetClientGameService.HandshakeSucceeded),
+                typeof(void), expectStatic: false,
+                typeof(ulong), typeof(PeerVersionInfo)),
+            NetClientOnConnectedToHost: TryResolveMethod(
+                typeof(NetClientGameService), nameof(NetClientGameService.OnConnectedToHost),
+                typeof(void), expectStatic: false,
+                Type.EmptyTypes),
+            NetClientOnDisconnectedFromHost: TryResolveMethod(
+                typeof(NetClientGameService), nameof(NetClientGameService.OnDisconnectedFromHost),
+                typeof(void), expectStatic: false,
+                typeof(ulong), typeof(NetErrorInfo)));
     }
 
     internal static MultiplayerBindings ValidateMultiplayer()
@@ -107,21 +151,49 @@ internal static class NeowNative
         return new MultiplayerBindings(
             MessageTypesInitialize: RequireMethod(
                 typeof(MessageTypes), nameof(MessageTypes.Initialize), Type.EmptyTypes),
-            PeerVersionInfoLocalDefault: RequireMethod(
-                typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault), Type.EmptyTypes),
-            StartRunLobbyHandleJoinRequest: RequireMethod(
+            PeerVersionInfoLocalDefault: RequireExactMethod(
+                typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault),
+                typeof(PeerVersionInfo), expectStatic: true, Type.EmptyTypes),
+            StartRunLobbyHandleJoinRequest: RequireExactMethod(
                 typeof(StartRunLobby), "HandleClientLobbyJoinRequestMessage",
+                typeof(void), expectStatic: false,
                 typeof(ClientLobbyJoinRequestMessage), typeof(ulong)),
-            StartRunLobbyBeginRunForAllPlayers: RequireMethod(
+            StartRunLobbyBeginRunForAllPlayers: RequireExactMethod(
                 typeof(StartRunLobby), "BeginRunForAllPlayers",
+                typeof(void), expectStatic: false,
                 typeof(string), typeof(List<ModifierModel>)),
-            NGameStartNewMultiplayerRun: RequireMethod(
+            NGameStartNewMultiplayerRun: RequireExactMethod(
                 typeof(NGame), nameof(NGame.StartNewMultiplayerRun),
-                typeof(StartRunLobby), typeof(bool), typeof(IReadOnlyList<ActModel>),
-                typeof(IReadOnlyList<ModifierModel>), typeof(string), typeof(int), typeof(DateTimeOffset?)),
-            RunManagerSetUpNewMultiplayer: RequireMethod(
+                typeof(Task<RunState>), expectStatic: false,
+                StartNewMultiplayerRunParams),
+            RunManagerSetUpNewMultiplayer: RequireExactMethod(
                 typeof(RunManager), nameof(RunManager.SetUpNewMultiplayer),
+                typeof(void), expectStatic: false,
                 typeof(RunState), typeof(StartRunLobby), typeof(bool), typeof(DateTimeOffset?)),
+            HandshakeManagerTryReadHandshakeMessage: RequireExactMethod(
+                typeof(HandshakeManager), "TryReadHandshakeMessage",
+                typeof(HandshakeResult), expectStatic: false,
+                typeof(ulong), typeof(PacketReader)),
+            NetClientHandshakeSucceeded: RequireExactMethod(
+                typeof(NetClientGameService), nameof(NetClientGameService.HandshakeSucceeded),
+                typeof(void), expectStatic: false,
+                typeof(ulong), typeof(PeerVersionInfo)),
+            NetClientOnConnectedToHost: RequireExactMethod(
+                typeof(NetClientGameService), nameof(NetClientGameService.OnConnectedToHost),
+                typeof(void), expectStatic: false,
+                Type.EmptyTypes),
+            NetClientOnDisconnectedFromHost: RequireExactMethod(
+                typeof(NetClientGameService), nameof(NetClientGameService.OnDisconnectedFromHost),
+                typeof(void), expectStatic: false,
+                typeof(ulong), typeof(NetErrorInfo)),
+            NetHostHandshakeManagerField: RequireInstanceField(
+                typeof(NetHostGameService), "_handshakeManager", typeof(HandshakeManager)),
+            NetClientHandshakeManagerField: RequireInstanceField(
+                typeof(NetClientGameService), "_handshakeManager", typeof(HandshakeManager)),
+            HandshakeManagerIsHandshaking: RequireExactMethod(
+                typeof(HandshakeManager), nameof(HandshakeManager.IsHandshaking),
+                typeof(bool), expectStatic: false,
+                typeof(ulong)),
             RunManagerCleanUp: RequireMethod(
                 typeof(RunManager), nameof(RunManager.CleanUp), typeof(bool)),
             EventSynchronizerCtor: RequireConstructor(
@@ -143,16 +215,60 @@ internal static class NeowNative
             BufferOnLocationChanged: RequireMethod(
                 typeof(RunLocationTargetedMessageBuffer),
                 nameof(RunLocationTargetedMessageBuffer.OnLocationChanged), typeof(RunLocation)),
-            NetHostOnPacketReceived: RequireMethod(
+            NetHostOnPacketReceived: RequireExactMethod(
                 typeof(NetHostGameService), nameof(NetHostGameService.OnPacketReceived),
+                typeof(void), expectStatic: false,
                 typeof(ulong), typeof(byte[]), typeof(NetTransferMode), typeof(int)),
             NetHostUpdate: RequireMethod(
                 typeof(NetHostGameService), nameof(NetHostGameService.Update), Type.EmptyTypes),
-            NetClientOnPacketReceived: RequireMethod(
+            NetClientOnPacketReceived: RequireExactMethod(
                 typeof(NetClientGameService), nameof(NetClientGameService.OnPacketReceived),
+                typeof(void), expectStatic: false,
                 typeof(ulong), typeof(byte[]), typeof(NetTransferMode), typeof(int)),
             NetClientUpdate: RequireMethod(
                 typeof(NetClientGameService), nameof(NetClientGameService.Update), Type.EmptyTypes));
+    }
+
+    private static MethodInfo? TryResolveMethod(
+        Type type,
+        string name,
+        Type expectedReturnType,
+        bool expectStatic,
+        params Type[] args)
+    {
+        MethodInfo? method = AccessTools.DeclaredMethod(type, name, args);
+        if (method is null || method.ReturnType != expectedReturnType || method.IsStatic != expectStatic)
+            return null;
+        return method;
+    }
+
+    private static MethodInfo RequireExactMethod(
+        Type type,
+        string name,
+        Type expectedReturnType,
+        bool expectStatic,
+        params Type[] args)
+    {
+        MethodInfo method = RequireMethod(type, name, args);
+        if (method.ReturnType != expectedReturnType || method.IsStatic != expectStatic)
+        {
+            throw new MissingMethodException(
+                type.FullName,
+                $"{name} (expected static={expectStatic}, return={expectedReturnType.FullName}; got static={method.IsStatic}, return={method.ReturnType.FullName})");
+        }
+        return method;
+    }
+
+    private static FieldInfo RequireInstanceField(Type type, string name, Type expectedFieldType)
+    {
+        FieldInfo field = RequireField(type, name);
+        if (field.IsStatic || field.FieldType != expectedFieldType)
+        {
+            throw new MissingFieldException(
+                type.FullName,
+                $"{name} (expected instance {expectedFieldType.FullName}; got static={field.IsStatic}, type={field.FieldType.FullName})");
+        }
+        return field;
     }
 
     private static MethodInfo RequireMethod(Type type, string name, params Type[] args) =>
