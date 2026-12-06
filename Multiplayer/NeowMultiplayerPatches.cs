@@ -402,9 +402,10 @@ internal static class NeowMultiplayerPatches
         }
 
         PeerVersionInfo? remoteVersion = hostService.GetVersionInfoForPeer(__1);
+        string reason = "peer-version-missing";
         if (remoteVersion.HasValue &&
             NeowMultiplayerCompatibility.ValidateRemotePeerVersionInfo(
-                hostService.LocalVersion, remoteVersion.Value, out _, out string reason))
+                hostService.LocalVersion, remoteVersion.Value, out _, out reason))
         {
             Log.Info($"[NeowRerollMod] lobby-preflight: join-request-compatible peer={__1}");
             return true;
